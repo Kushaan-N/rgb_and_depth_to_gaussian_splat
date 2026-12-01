@@ -7,11 +7,16 @@
 #   assets     BiRefNet crops + image-to-3D assets of every object (mv_asset_gen.py, TRELLIS)          [GPU]
 #   evidence   per object: cleaned LiDAR cluster, views, measured free space / seen surface, VLM crops [CPU]
 #   recipe     vision-language shape recipe + detection check (vlm.py; needs internet + key file)      [HTTP]
+#              + the part-based v4 recipe (prompts_v4.py / parts.py) when object_layers.vlm.recipe_v4
+#   refine     render-compare-fix loop: best first recipe on held-out views, then object_layers.vlm.refine_rounds rounds of
+#              vlm.py fix (real cut-out | rebuilt | silhouette diff -> edited recipe) + object_layers.py refine (kept only if
+#              held-out IoU improves) -> vlm/recipe_best_obj<id>.json                                    [CPU, HTTP]
 #   candidates primitive fit and generated mesh, both carved + textured from real photos, sheets       [CPU]
 #   select     vision-language choice between the candidates                                           [HTTP]
 #   finalize   final meshes (+ review rounds: vlm.py review -> edits -> finalize), GLB / USD            [CPU, HTTP]
 #   floor      floor texture completed under / behind the objects, flat floor gaussians               [GPU]
 #   compose    background splat + floor + object meshes as surface gaussians -> <E>/<NAME>_layers[_TAG]{,_refaxes}.ply
+#              (+ needle / pin smoothing, object_layers.needles: needle_fix.py; stage `needles` redoes only that step)
 #   eval       live SuperSplat: on-path both sort modes, orbit montages before / after, off-path moves
 #   WHY=... scripts/sub.sh -A pi_donghyunkim_umass_edu -o logs/%x-%j.out sbatch/object_layers.sbatch configs/<seq>.yaml
 # Env: VLM_ENABLE=0 (no API calls at all, cache unused), NAME (input <E>/<NAME>.ply), IN, TAG, REF_NAME (objects / orbit source), ASSET_GEN (asset dir to reuse), STAGES (subset, in
@@ -44,7 +49,7 @@ DATA="$P/onpath/data_orig"; TEST="$P/onpath/test"; RT="$P/viewer_bench/reference
 CLOUD="$P/offpath/depth/lidar_static.ply"; [ -f "$CLOUD" ] || CLOUD="$P/depth_cloud.ply"
 SO=scripts/solidify_unseen.py; OL=scripts/object_layers/object_layers.py; VL=scripts/object_layers/vlm.py; VS=(scripts/viewer_shots.py --engine current)
 MOVES="${MOVES:-0 -0.3 1.0;0 -0.6 1.5}"; EVERY_OFF="${EVERY_OFF:-40}"
-STAGES="${STAGES:-prep detect assets evidence recipe candidates select finalize floor compose eval}"
+STAGES="${STAGES:-prep detect assets evidence recipe refine candidates select finalize floor compose needles meshes eval}"
 has() { [[ " $STAGES " == *" $1 "* ]]; }; need() { [ ! -e "$1" ]; }; needt() { [ "${FORCE:-0}" = 1 ] || [ ! -e "$1" ]; }
 hostname; date; (nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null || echo "no GPU"); mkdir -p "$T" "$D" logs
 module load cuda/12.4.1 gcc/9.4.0 2>/dev/null || true; module list 2>&1 | tail -2
@@ -107,12 +112,24 @@ if has assets && [ "$(get object_layers.hunyuan 1)" = 1 ] && [ -x "$HPY" ] && [ 
 fi
 [ -d "$HYD" ] && [ "${HUNYUAN:-1}" = 1 ] && COMMON+=(--extra-gen-dir "$HYD")
 if has evidence; then
-  need "$T/evidence.json" && "$TPY" "$OL" evidence "${COMMON[@]}" ${IDS:-}
+  if [ ! -e "$T/evidence.json" ]; then "$TPY" "$OL" evidence "${COMMON[@]}" ${IDS:-}
+  else "$TPY" "$OL" evidence "${COMMON[@]}" ${IDS:-} --missing-crops; fi   # incremental: objects without VLM crops / evidence yet
 fi
 if has recipe && vlm_on recipe; then
-  "$LPY" "$VL" recipe "${VLM[@]}" || true
+  "$LPY" "$VL" recipe "${VLM[@]}" ${IDS:-} || true
   # detection check: clusters the model sees as several objects / a partial object are split / merged, then described again
-  "$TPY" "$OL" evidence "${COMMON[@]}" --apply-detection ${IDS:-} && "$LPY" "$VL" recipe "${VLM[@]}" || true
+  "$TPY" "$OL" evidence "${COMMON[@]}" --apply-detection ${IDS:-} && "$LPY" "$VL" recipe "${VLM[@]}" ${IDS:-} || true
+  if vlm_on recipe_v4; then "$LPY" "$VL" recipe "${VLM[@]}" --prompts v4 --out-prefix recipe4 ${IDS:-} || true; fi
+fi
+if has refine && vlm_on recipe && vlm_on refine; then
+  NRF="$(get object_layers.vlm.refine_rounds 3)"
+  "$TPY" "$OL" refine "${COMMON[@]}" --round 0 ${IDS:-} | grep -E "refine|REFINE|Error|Traceback" || true
+  for k in $(seq 1 "$NRF"); do
+    "$LPY" "$VL" fix "${VLM[@]}" --prompts v4 --round "$k" ${IDS:-} || true
+    ls "$T"/vlm/fix_obj*_r"$k".json >/dev/null 2>&1 || { echo "[refine] round $k: no edits returned: loop ends"; break; }
+    "$TPY" "$OL" refine "${COMMON[@]}" --round "$k" ${IDS:-} | grep -E "refine|REFINE|Error|Traceback" || true
+  done
+  [ -x "$LPY" ] && "$LPY" "$VL" cost "${VLM[@]}" | tail -1
 fi
 if has candidates; then
   needt "$T/candidates.json" && "$TPY" "$OL" candidates "${COMMON[@]}" ${IDS:-}
@@ -150,6 +167,7 @@ if has floor; then
     "$SPY" scripts/fill_harm_ply.py --base "$T/floor_base.ply" --filled "$T/floor_filled.ply" --dataset "$DATA" --out "$BG" | tail -3
   fi
 fi
+NEEDLES="$(get object_layers.needles.enable 0)"; CMPOUT="$OUTPLY"; [ "$NEEDLES" = 1 ] && CMPOUT="${OUTPLY%.ply}_preneedle.ply"
 if has compose; then
   MAPA=(); [ -f "$BG" ] || { BG="$IN"; MAPA=(--map "$T/floor_map_inpainted.npz"); }   # no floor stage: discs under the objects only
   [ -f "$T/gate.json" ] || { twstats "$IN" "$T/train_w_in.npz"; "$SPY" "$OL" gate "${GATE[@]}"; }
@@ -161,17 +179,28 @@ if has compose; then
     needt "$RAW" && "$TPY" "$OL" compose --dir "$T" --cfg-json "$T/config.json" --sim3-json "$P/sim3.json" --ply "$BG" "${MAPA[@]}" --train-stats "$T/train_w_bg.npz" --cloud "$CLOUD" ${IDS:-} --out "$RAW"
     PF=$("$CPUPY" -c "import json,sys; j=json.load(open(sys.argv[1])); print(j['rows_out'] - j['inserted'])" "${RAW%.ply}_layers.json")
     # shellcheck disable=SC2046
-    needt "$OUTPLY" && "$SPY" scripts/clean_haze.py clean --ply "$RAW" --dataset "$DATA" --cloud "$CLOUD" --sim3-json "$P/sim3.json" \
-      --freespace-grid "$P/freespace/grid/onpath.npz" --protect-from "$PF" --stats "$T/floaters_stats.npz" --out "$OUTPLY" \
+    needt "$CMPOUT" && "$SPY" scripts/clean_haze.py clean --ply "$RAW" --dataset "$DATA" --cloud "$CLOUD" --sim3-json "$P/sim3.json" \
+      --freespace-grid "$P/freespace/grid/onpath.npz" --protect-from "$PF" --stats "$T/floaters_stats.npz" --out "$CMPOUT" \
       $(get object_layers.floaters.args "") | grep -E "\[haze\] (cand|iter|train|removed|per)"
   else
-    needt "$OUTPLY" && "$TPY" "$OL" compose --dir "$T" --cfg-json "$T/config.json" --sim3-json "$P/sim3.json" --ply "$BG" "${MAPA[@]}" --train-stats "$T/train_w_bg.npz" --cloud "$CLOUD" ${IDS:-} --out "$OUTPLY"
+    needt "$CMPOUT" && "$TPY" "$OL" compose --dir "$T" --cfg-json "$T/config.json" --sim3-json "$P/sim3.json" --ply "$BG" "${MAPA[@]}" --train-stats "$T/train_w_bg.npz" --cloud "$CLOUD" ${IDS:-} --out "$CMPOUT"
   fi
-  [ -z "$FRAME" ] || { needt "${OUTPLY%.ply}_refaxes.ply" && "$CPUPY" scripts/sim3_align_splat.py --colmap-model "$P/dataset/sparse/0" \
+fi
+if { has compose || has needles; } && [ "$NEEDLES" = 1 ] && [ -f "$CMPOUT" ]; then
+  # needle / pin smoothing on the composed scene (NEEDLE_ARGS: e.g. "--mode clamp" / "--regions all" for variants)
+  { has needles || needt "$OUTPLY"; } && "$TPY" scripts/object_layers/needle_fix.py --ply "$CMPOUT" --out "$OUTPLY" --dir "$T" --sim3-json "$P/sim3.json" \
+    --cfg-json "$T/config.json" ${NEEDLE_ARGS:-} | cut -c1-1500
+fi
+if has compose || has needles; then
+  [ -z "$FRAME" ] || { { has needles || needt "${OUTPLY%.ply}_refaxes.ply"; } && "$CPUPY" scripts/sim3_align_splat.py --colmap-model "$P/dataset/sparse/0" \
     --gt-model "$FRAME" --in-ply "$OUTPLY" --out-ply "${OUTPLY%.ply}_refaxes.ply" | tail -1; }
   ls -la "$OUTPLY"*; md5sum "$OUTPLY" | tee "$T/output.md5"
   # floor-only views behind / above every meshed object, input vs layered background (objects removed in both)
   "$SPY" "$OL" floorviews --dir "$T" --cfg-json "$T/config.json" --sim3-json "$P/sim3.json" --dataset "$DATA" --base-ply "$IN" --ply "$BG" || true
+fi
+if has meshes && [ -f "$T/scene.glb" ]; then   # mesh delivery: scene.glb + scene.usda + per-object GLBs -> <E>/meshes_<TAG>.tgz
+  MT="$E/meshes${TAG:+_$TAG}.tgz"; ( cd "$T" && tar -czhf "$MT" scene.glb $(ls scene.usda 2>/dev/null) $(ls obj*.glb) objects_layers.json )
+  bash scripts/deliver.sh "$MT"
 fi
 has eval || { date; echo OBJ_LAYERS_DONE; exit 0; }
 
