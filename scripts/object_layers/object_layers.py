@@ -27,6 +27,7 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, os.path.dirname(HERE)); sys.path.insert(0, HERE)
 from build_depth_targets import quat_to_R, read_text_model  # noqa: E402
+import parts as PT  # noqa: E402  (part-based recipe vocabulary of prompts_v4: whitelisted, data only)
 
 C0 = 0.28209479177387814
 DEF = dict(voxel_m=0.005, max_voxels=6e6, margin_m=0.08, cam_max_m=4.0, max_views=160, tol_abs_m=0.012, tol_rel=0.01, min_free_views=3,
@@ -35,7 +36,7 @@ DEF = dict(voxel_m=0.005, max_voxels=6e6, margin_m=0.08, cam_max_m=4.0, max_view
            mv_min_share=0.02, mv_feather_px=3, min_face_psnr=20.0, solid_margin_m=0.015, floor_pixel_m=-1.0, backing_m=0.008, backing_sigma=0.7, backing_inset_m=0.0015, shadow_cams=1000, colour_reach_m=0.15, refit_iters=600, max_object_loss_db=2.0, gate_frames=20, base_m=0.02, prefer_prim_iou_tol=0.03, foot_close_m=0.03, foot_grow_m=0.01, photo_tol_m=0.015, rest_m=0.06, auto_box_resid_m=0.012, seam_m=0.02, val_every=6, zone_m=0.03, floor_m=0.012, gauss_sigma=0.9, gauss_thick_m=0.0005, gauss_opacity=0.985,
            floor_close_m=0.25, shadow_reach_m=1.0, strict_gates=False, fallback_object_loss_db=0.0, unseen_fill='synth', synth_patch_m=0.06, synth_z=3.0, synth_q_mult=1.5, synth_contact_m=0.06, shell_m=0.02, extent_cap_m=0.05, zone_mode='sdf', seen_from='splat', inner_keep_m=10.0, local_floor=False, unseen_clear_m=0.10, unseen_clear_min_h=0.05, min_vis_views=2, keep_train_w=0.05, match_unseen_colour=True, vd_refit_iters=400, vd_cone_deg=50.0, vd_lambda=2.0, min_prim_confidence=0.3, plane_snap=True, max_edit_m=0.05, vlm_images=4,
            halo=False, halo_m=0.12, halo_floor_h=0.03, halo_out_m=0.03, halo_min_opacity=0.15, halo_aniso=6.0, halo_vd=0.6, halo_glitter_out_m=0.0, halo_redraw_m=0.0,
-           halo_lidar_m=0.03, halo_lidar_gap_m=0.05, halo_support_m=0.015, halo_support_op=0.3, halo_nomesh=True, halo_nomesh_out_m=0.06, skirt_h=0.0, skirt_m=0.02, crop_min_cov=0.03, crop_rel_cov=0.5)
+           refine_iou_eps=0.005, mask_floor_m=0.04, refine_psnr_eps=0.2, refine_views=4, halo_lidar_m=0.03, halo_lidar_gap_m=0.05, halo_support_m=0.015, halo_support_op=0.3, halo_nomesh=True, halo_nomesh_out_m=0.06, skirt_h=0.0, skirt_m=0.02, crop_min_cov=0.03, crop_rel_cov=0.5)
 
 
 # ------------------------------------------------------------------ small helpers
@@ -43,10 +44,14 @@ def sim3(path):
     j = json.load(open(path)); return float(j["scale"]), np.array(j["R"]), np.array(j["t"])
 
 
+MASK_Z = [0.015]   # object-mask floor band of the held-out check / comparison sheets (set from cfg mask_floor_m by load_cfg)
+
+
 def load_cfg(a):
     c = dict(DEF)
     if a.cfg_json and os.path.exists(a.cfg_json):
         c.update({k: v for k, v in json.load(open(a.cfg_json)).items() if k in DEF})
+    MASK_Z[0] = float(c["mask_floor_m"])
     return c
 
 
@@ -212,6 +217,9 @@ def evidence(a):
     if a.gen_dir and os.path.exists(os.path.join(a.gen_dir, "crops.json")):
         agc = {c["id"]: c["views"] for c in json.load(open(os.path.join(a.gen_dir, "crops.json")))}
     work = [(o["id"], pts[f"obj{o['id']}"]) for o in meta["objects"] if not a.ids or o["id"] in a.ids]; notes = {}; prev = {}
+    if a.missing_crops:                                                     # incremental: only objects without evidence or VLM crops yet
+        work = [(i, X) for i, X in work if not glob.glob(os.path.join(a.dir, "vlm_in", f"obj{i}_cut*.jpg")) or not os.path.exists(os.path.join(a.dir, "ev", f"obj{i}.npz"))]
+        print(f"[layers] evidence: objects without crops / evidence: {[i for i, _ in work]}", flush=True)
     if a.apply_detection:
         work, notes = apply_detection(a, work, n, d); ef = os.path.join(a.dir, "evidence.json")
         prev = {r_["id"]: r_ for r_ in json.load(open(ef))["objects"]} if os.path.exists(ef) else {}
@@ -324,6 +332,7 @@ def evidence(a):
                 mk = (np.abs(Pl[..., 0]) < half[0] + 0.03) & (np.abs(Pl[..., 1]) < half[1] + 0.03) & (Pl[..., 2] > 0.015) & (Pl[..., 2] < hmax + 0.03) & (SD > 0)
                 if a.seg_dir and not cov and mk.sum() < 0.25 * (x1 - x0) * (y1 - y0):   # mostly hidden behind something in this frame
                     continue
+                mk = seg_object_union(a.seg_dir, nm, mk, (x0, x1, y0, y1))
                 cut = cv2.warpAffine(img * mk[..., None], M, (512, 512), flags=cv2.INTER_CUBIC, borderValue=0)
                 cut = np.clip(cut[..., ::-1] * 255, 0, 255).astype(np.uint8)
             cv2.imwrite(os.path.join(a.dir, "vlm_in", f"obj{oid}_cut{k}.jpg"), cut, [cv2.IMWRITE_JPEG_QUALITY, 90])
@@ -333,7 +342,10 @@ def evidence(a):
                         surface_voxels=int(((surf >= cfg["min_surf_views"]) & ~fm).sum()), azimuth_coverage=round(float(len({int((x + np.pi) / (2 * np.pi) * 16) % 16 for x in az}) / 16), 2),
                         vlm_crops=len(names), seconds=round(time.time() - t0)))
         print("[layers] evidence " + json.dumps(rep[-1]), flush=True)
-    json.dump(dict(objects=rep, floor=meta["floor"], cfg=cfg, detection_notes={str(k): v for k, v in notes.items()}), open(os.path.join(a.dir, "evidence.json"), "w"), indent=1)
+    ef = os.path.join(a.dir, "evidence.json")
+    if (a.ids or a.missing_crops) and os.path.exists(ef):                  # partial run: the other objects' entries stay
+        done = {r_["id"] for r_ in rep}; rep = sorted([r_ for r_ in json.load(open(ef))["objects"] if r_["id"] not in done] + rep, key=lambda r_: r_["id"])
+    json.dump(dict(objects=rep, floor=meta["floor"], cfg=cfg, detection_notes={str(k): v for k, v in notes.items()}), open(ef, "w"), indent=1)
 
 
 def ndimage_dilate(m, it):
@@ -352,6 +364,26 @@ def person_mask(seg_dir, name):
     for m, k in zip(M, kinds):
         if k == "person":
             out |= m
+    return out
+
+
+def seg_object_union(seg_dir, name, mk, rect, inside=0.7, touch=0.03):
+    """depth mask mk grown by the segmenter's object masks (not person) of that frame that lie mostly inside the object's
+    projected box rect = (x0, x1, y0, y1) and touch mk: thin / dark frames the depth test catches only in pieces."""
+    if not seg_dir:
+        return mk
+    f = os.path.join(seg_dir, os.path.splitext(name)[0] + ".npz")
+    if not os.path.exists(f):
+        return mk
+    z = np.load(f); n, H, W = z["shape"]; kinds = [str(x) for x in z["kinds"]]
+    if not n or (H, W) != mk.shape:
+        return mk
+    M = np.unpackbits(z["masks"], axis=-1, count=W).astype(bool); box = np.zeros_like(mk)
+    x0, x1, y0, y1 = (int(round(v)) for v in rect); box[max(0, y0):max(0, y1), max(0, x0):max(0, x1)] = True; out = mk.copy()
+    for m, k in zip(M, kinds):
+        ms = m.sum()
+        if k != "person" and ms > 50 and (m & box).sum() >= inside * ms and (m & mk).sum() >= touch * ms:
+            out |= m & box
     return out
 
 
@@ -389,6 +421,8 @@ def prim_local(p, P):
 
 
 def prim_sdf(p, P):
+    if p["type"] in ("obox", "seg", "taper"):                              # part-based recipe atoms (parts.py)
+        return PT.atom_sdf(p, P)
     xp, yp, z = prim_local(p, P); sx, sy, sz = p["sx"], p["sy"], p["sz"]; ty = p["type"]
     if ty == "cuboid":
         return box_sdf(xp, yp, z - sz / 2, sx / 2, sy / 2, sz / 2)
@@ -559,6 +593,84 @@ def fit_prims(rec, ev, cfg, rng, inits=None):
                 free_pen_m=round(float(np.maximum(-prims_sdf(pr, Fp)[0], 0).mean()), 4) if len(Fp) else 0.0)
 
 
+def prims_json(prims):
+    r4 = lambda v: np.round(np.asarray(v, float), 4).tolist() if isinstance(v, (np.ndarray, list, tuple)) else (round(float(v), 4) if isinstance(v, (float, np.floating)) else v)
+    return [{k: r4(v) for k, v in p.items()} for p in prims]
+
+
+def recipe_parts(rec):
+    """validated part list of a prompts_v4 recipe (whitelisted vocabulary, clipped numbers) + problems."""
+    return PT.validate(rec.get("parts") or [])
+
+
+def assembly(rec, parts, half, hmax, fx, fy, swap, vox, p):
+    """v4 recipe -> solids in the object frame for one mirror / axis assignment and global fit p = (yaw, tx, ty, log sx, log sy,
+    log sz): the LiDAR box scaled per axis, the recipe laid out in it (thicknesses / diameters stay metric), then rotated about z
+    and shifted. v3 primitives in the same recipe are laid out the same way (stacking resolved)."""
+    h2 = np.asarray(half, float) * np.exp(p[3:5]); H = hmax * float(np.exp(p[5])); bu, bv = 2 * h2; long_u = (bu >= bv) != swap
+
+    def vec(x, y):
+        x, y = fx * x, fy * y
+        return (x, y) if long_u else (y, x)
+    B = (bu, bv) if long_u else (bv, bu); out = []
+    leg = [q for q in (rec.get("primitives") or []) if q.get("type") in PT.LEGACY]
+    if leg:
+        p0 = prims_init({"primitives": leg}, h2, H, fx, fy, swap, vox)
+        if p0:
+            for q in prims_unpack(p0, prims_pack(p0), lim=(5.0, 5.0), yaw_free=False):
+                c = PT._rot_z(p[0]) @ np.r_[q["cx"], q["cy"], 0.0]; q["cx"], q["cy"] = c[0] + p[1], c[1] + p[2]; q["yaw"] += p[0]; out.append(q)
+    return out + PT.transform(PT.expand(parts, B, vec, H), p[0], p[1:3])
+
+
+def fit_parts(rec, ev, cfg, rng):
+    """part-based recipe: the layout is the model's (and the render-compare loop's); the fit only registers it -- yaw, shift and
+    per-axis scale of the whole assembly against seen surface + LiDAR, penalising solid in measured free space (as fit_prims)."""
+    from scipy import ndimage
+    from scipy.optimize import minimize
+    parts, bad = recipe_parts(rec)
+    if not parts:
+        return None
+    G = ev["G"]; E = ev["Lc"][ev["surf"]]; E = E[rng.choice(len(E), min(4000, len(E)), replace=False)] if len(E) else np.zeros((0, 3))
+    Lp = ev["lidar"]; Lp = Lp[Lp[:, 2] > 0.03]; Lp = Lp[rng.choice(len(Lp), min(2000, len(Lp)), replace=False)]
+    occ = ev["surf"].copy(); ij, ok = G.index(ev["lidar"]); occ[ij[ok, 0], ij[ok, 1], ij[ok, 2]] = True
+    near = ndimage.distance_transform_edt(~occ) * G.vox < 0.10; Fp = ev["Lc"][ev["free"] & near & (ev["Lc"][..., 2] > 0.01)]
+    Fp = Fp[rng.choice(len(Fp), min(6000, len(Fp)), replace=False)] if len(Fp) else np.zeros((0, 3))
+    hmax = float(np.percentile(np.concatenate([E[:, 2], Lp[:, 2]]), 99.5)) if len(E) + len(Lp) else ev["hmax"]
+
+    def cost(p, fx, fy, sw):
+        pr = assembly(rec, parts, ev["half"], hmax, fx, fy, sw, G.vox, p); c = 0.0
+        if len(E):
+            c += 0.7 * np.minimum(np.abs(prims_sdf(pr, E)[0]), 0.05).mean()
+        if len(Lp):
+            c += 0.3 * np.minimum(np.abs(prims_sdf(pr, Lp)[0]), 0.05).mean()
+        if len(Fp):
+            c += 2.0 * np.minimum(np.maximum(-prims_sdf(pr, Fp)[0], 0), 0.05).mean()
+        return c + 0.01 * float((p[3:] ** 2).sum())                        # scale stays near the measured box
+    asp = min(ev["half"]) / max(ev["half"]); z6 = np.zeros(6); inits = []
+    for sw in ((False, True) if asp > 0.7 else (False,)):
+        for fx in (1, -1):
+            for fy in (1, -1):
+                for yw in (0.0, np.pi / 2) if asp > 0.85 else (0.0,):
+                    p0 = z6.copy(); p0[0] = yw; inits.append((cost(p0, fx, fy, sw), p0, fx, fy, sw))
+    inits.sort(key=lambda x: x[0]); best = None
+    for c0, p0, fx, fy, sw in inits[:3]:
+        bnd = [(p0[0] - 0.35, p0[0] + 0.35), (-0.08, 0.08), (-0.08, 0.08)] + [(-0.3, 0.3)] * 3
+        r = minimize(cost, p0, args=(fx, fy, sw), method="Powell", bounds=bnd, options=dict(maxfev=1500, xtol=1e-3, ftol=1e-5))
+        if best is None or r.fun < best[0]:
+            best = (float(r.fun), assembly(rec, parts, ev["half"], hmax, fx, fy, sw, G.vox, r.x), float(c0), r.x, (fx, fy, sw))
+    pr = best[1]; res = float(np.minimum(np.abs(prims_sdf(pr, E)[0]), 0.05).mean()) if len(E) else None
+    return dict(prims=pr, cost=round(best[0], 4), init_cost=round(best[2], 4), resid_m=None if res is None else round(res, 4), parts=len(parts), atoms=len(pr),
+                part_problems=bad, fit=[round(float(x), 3) for x in best[3]], mirror=best[4],
+                free_pen_m=round(float(np.maximum(-prims_sdf(pr, Fp)[0], 0).mean()), 4) if len(Fp) else 0.0)
+
+
+def fit_recipe(rec, ev, cfg, rng):
+    """prompts_v4 recipe with parts -> fit_parts; v3 primitives only -> fit_prims (per-primitive fit, as before)."""
+    if rec.get("parts"):
+        return fit_parts(rec, ev, cfg, rng)
+    return fit_prims(rec, ev, cfg, rng)
+
+
 def prim_field(prims, ev, cfg):
     from scipy import ndimage
     G = ev["G"]; P = ev["Lc"].reshape(-1, 3); f = np.concatenate([prims_sdf(prims, P[i:i + 2000000])[0] for i in range(0, len(P), 2000000)]).reshape(G.shape)
@@ -683,7 +795,7 @@ def field_mesh(field, ev, cfg, rng, snap):
     G = ev["G"]; f = np.pad(field, 1, constant_values=float(np.abs(field).max()) or 1.0)
     if not ((f < 0).any() and (f > 0).any()):
         return None
-    v, fc, _, _ = measure.marching_cubes(f, 0.0); V = G.lo + (v - 1 + 0.5) * G.vox
+    v, fc, _, _ = measure.marching_cubes(f, 0.0, allow_degenerate=False); V = G.lo + (v - 1 + 0.5) * G.vox   # no degenerate faces: watertight
     m = trimesh.Trimesh(V, fc, process=True); parts = m.split(only_watertight=False)
     if len(parts) > 1:
         ar = [p.area for p in parts]; m = trimesh.util.concatenate([p for p, a_ in zip(parts, ar) if a_ >= 0.05 * max(ar)])
@@ -797,8 +909,10 @@ def charts_of(prims, L, Nl):
         m = pi == k
         if not m.any():
             continue
-        c, s_ = np.cos(p["yaw"]), np.sin(p["yaw"]); ex, ey, ez = np.array([c, s_, 0]), np.array([-s_, c, 0]), np.array([0, 0, 1.0])
-        if p["type"] == "cuboid":
+        c, s_ = np.cos(p.get("yaw", 0.0)), np.sin(p.get("yaw", 0.0)); ex, ey, ez = np.array([c, s_, 0]), np.array([-s_, c, 0]), np.array([0, 0, 1.0])
+        if p["type"] in ("obox", "seg", "taper"):
+            nf, _ = PT.atom_normals(p)
+        elif p["type"] == "cuboid":
             nf = [ex, -ex, ey, -ey, ez]
         elif p["type"] == "wedge":
             sl = (p["sz"] * ex + p["sx"] * ez); nf = [sl / np.linalg.norm(sl), -ex, ey, -ey]
@@ -807,11 +921,14 @@ def charts_of(prims, L, Nl):
         else:
             nf = [ez] if p.get("axis", "z") == "z" else [ex, -ex]
         nf = np.array(nf); sc_ = Nl[m] @ nf.T; j = sc_.argmax(1); side = np.zeros(m.sum(), bool)
-        if p["type"] == "cylinder":
+        if p["type"] in ("cylinder", "seg"):
             side = sc_.max(1) < 0.7; j = np.where(side, len(nf), j)
         idx = np.nonzero(m)[0]
         for jj in np.unique(j):
             q = idx[j == jj]; key = 100 * k + int(jj); cid[q] = key; mats[key] = p["material"]
+            if jj == len(nf) and p["type"] == "seg":                        # rod side: arc length x axial coordinate
+                u_ = nf[0]; w_ = np.cross(u_, ez if abs(u_[2]) < 0.9 else ex); w_ /= np.linalg.norm(w_); v_ = np.cross(u_, w_); d_ = L[q] - p["a"]
+                uv[q] = np.stack([p["r"] * np.arctan2(d_ @ v_, d_ @ w_), d_ @ u_], 1); cls[q] = 1 if abs(u_[2]) > 0.7 else 2; continue
             if jj == len(nf):                                               # cylinder side: arc length x axial coordinate
                 xp, yp, z = prim_local(p, L[q])
                 if p.get("axis", "z") == "z":
@@ -944,11 +1061,20 @@ def gen_colours(V, col, seen, al):
     return out, f"generated texture colour-matched on {int(m.sum())} seen vertices"
 
 
-def obj_mask(cam, SD, ev, s, R, t):
+def obj_mask(cam, SD, ev, s, R, t, zmin=0.015):
     ys, xs = np.mgrid[0:cam["H"], 0:cam["W"]]
     ray = np.stack([(xs + 0.5 - cam["cx"]) / cam["fx"], (ys + 0.5 - cam["cy"]) / cam["fy"], np.ones_like(xs, float)], -1); ray /= np.linalg.norm(ray, axis=-1, keepdims=True)
     Pl = ev["fr"].loc(s * (((ray * SD[..., None]).reshape(-1, 3) - cam["t"]) @ cam["R"]) @ R.T + t).reshape(cam["H"], cam["W"], 3)
-    return (np.abs(Pl[..., 0]) < ev["half"][0] + 0.04) & (np.abs(Pl[..., 1]) < ev["half"][1] + 0.04) & (Pl[..., 2] > 0.015) & (Pl[..., 2] < ev["hmax"] + 0.04) & (SD > 0)
+    return (np.abs(Pl[..., 0]) < ev["half"][0] + 0.04) & (np.abs(Pl[..., 1]) < ev["half"][1] + 0.04) & (Pl[..., 2] > zmin) & (Pl[..., 2] < ev["hmax"] + 0.04) & (SD > 0)
+
+
+def low_hits(cam, th, ev, s, R, t):
+    """pixels whose rendered mesh point lies in the floor band (below MASK_Z): a lifted splat floor patch under the object
+    is not object in the real mask, and the mesh's own contact band is not counted against it either."""
+    ys, xs = np.mgrid[0:cam["H"], 0:cam["W"]]
+    d = np.stack([(xs + 0.5 - cam["cx"]) / cam["fx"], (ys + 0.5 - cam["cy"]) / cam["fy"], np.ones_like(xs, float)], -1).reshape(-1, 3) @ cam["R"]
+    d /= np.linalg.norm(d, axis=1, keepdims=True); P = cam["C"] + d * th.reshape(-1, 1)
+    return ((ev["fr"].loc(s * (P @ R.T) + t)[:, 2] < MASK_Z[0]) & (th.reshape(-1) > 0)).reshape(cam["H"], cam["W"])
 
 
 def numeric(sc, F, C, cams, depth_dir, ev, s, R, t):
@@ -957,7 +1083,8 @@ def numeric(sc, F, C, cams, depth_dir, ev, s, R, t):
         SD = depth_of(depth_dir, c["name"])
         if SD is None:
             continue
-        img, mk, _ = render(sc, F, C, c); real = load_img(c); rm = obj_mask(c, SD, ev, s, R, t)
+        img, mk, th = render(sc, F, C, c); real = load_img(c); rm = obj_mask(c, SD, ev, s, R, t, zmin=MASK_Z[0])
+        mk = mk & ~low_hits(c, th, ev, s, R, t)                             # the floor contact band is judged on neither side
         if rm.sum() < 200:
             continue
         iou.append(float((mk & rm).sum() / max((mk | rm).sum(), 1))); b = mk & rm
@@ -997,6 +1124,43 @@ def save_cand(path, m, C, seen, fr, extra):
                         seen=seen, meta=json.dumps(extra, default=str), **{f"fr_{k}": np.asarray(v) for k, v in fr.dump().items()})
 
 
+def build_textured(a, name, f, aux, ev, cfg, rng, trn, oid, srt):
+    """field -> mesh -> real photos baked on the faces the training views saw -> unseen faces completed (prim: same-material
+    synthesis on the primitive / part charts; gen: colour-matched generated texture) -> (m, nsnap, col, seen, how, L, F, Vd, ray scene)."""
+    s, R, t = srt; fr = ev["fr"]; to_ds = lambda X: ((X - t) @ R) / s
+    mm = field_mesh(f, ev, cfg, rng, snap=cfg["plane_snap"] and name == "gen")
+    if mm is None:
+        return None
+    m, nsnap = mm; L = np.asarray(m.vertices); Nl = np.asarray(m.vertex_normals); Vd = to_ds(fr.met(L)); Nd = fr.vec(Nl) @ R; F = np.asarray(m.faces)
+    col, seen, q, gain = bake(Vd, Nd, F, trn, a.splat_depth_dir, s, cfg, height=lambda Pd_: fr.loc(s * (Pd_ @ R.T) + t)[:, 2])
+    seen &= L[:, 2] > cfg["base_m"]                                          # the contact line photographs as floor: completed from above instead
+    if name == "prim":
+        cid, uv, cls, mats = charts_of(aux["prims"], L, Nl)
+        if cfg["unseen_fill"] == "synth":
+            col, how, seen = fill_synth(col, seen, q, cid, uv, cls, mats, cfg["texel_m"], cfg, np.random.default_rng(oid), L[:, 2])
+        else:
+            col, how = fill_same_material(col, seen, cid, uv, cls, mats, cfg["texel_m"])
+    else:
+        col, how = gen_colours(L, col, seen, aux)
+    col = seam_blend(L, col, seen, cfg["seam_m"])
+    return m, nsnap, col, seen, how, L, F, Vd, ray_scene(Vd, F)
+
+
+def api_views(a, vc, ev, srt, n=12):
+    """training views whose photos may go to the API: segmented frames with no person anywhere near the object, most of the
+    object visible first (without a segmentation: the views as given)."""
+    if not a.seg_dir:
+        return vc[:n]
+    s, R, t = srt; out = []
+    for c in vc[::max(1, len(vc) // 40)]:
+        pm = person_mask(a.seg_dir, c["name"]); SD_ = depth_of(a.splat_depth_dir, c["name"])
+        if pm is not None and SD_ is not None:
+            om = obj_mask(c, SD_, ev, s, R, t, zmin=MASK_Z[0])
+            if not (pm & ndimage_dilate(om, 25)).any():
+                out.append((int(om.sum()), c))
+    return [c for _, c in sorted(out, key=lambda x: -x[0])[:n]]
+
+
 def candidates(a):
     import cv2
     cfg = load_cfg(a); s, R, t = sim3(a.sim3_json); to_ds = lambda X: ((X - t) @ R) / s; cams = {c["name"]: c for c in load_cams(a.dataset)}
@@ -1009,19 +1173,21 @@ def candidates(a):
         t0 = time.time(); rng = np.random.default_rng(0); ev = load_ev(a, oid, cfg); fr = ev["fr"]; r = rep[oid] = {"box_m": o["box_m"]}
         vc = [cams[n_] for n_ in ev["views"] if n_ in cams]; val = vc[cfg["val_every"] // 2::cfg["val_every"]]; vn = {c["name"] for c in val}; trn = [c for c in vc if c["name"] not in vn] or vc
         fields = {}
-        rf = os.path.join(a.dir, "vlm", f"recipe_obj{oid}.json")
+        rf = os.path.join(a.dir, "vlm", f"recipe_best_obj{oid}.json")      # render-compare-fix result (refine), else the first recipe
+        rf = rf if os.path.exists(rf) else os.path.join(a.dir, "vlm", f"recipe_obj{oid}.json")
         if os.path.exists(rf):
             rec = json.load(open(rf)); r["recipe"] = {k: rec.get(k) for k in ("summary", "detection", "confidence", "symmetry")}
-            r["recipe"]["primitives"] = [f"{p.get('type')}:{p.get('material')}" for p in rec.get("primitives", [])]
-            if rec.get("primitives") and float(rec.get("confidence", 0) or 0) >= cfg["min_prim_confidence"]:
+            r["recipe"]["primitives"] = [f"{p.get('type')}:{p.get('material')}" for p in (rec.get("parts") or rec.get("primitives") or [])]
+            r["recipe"]["file"] = os.path.basename(rf)
+            if (rec.get("primitives") or rec.get("parts")) and float(rec.get("confidence", 0) or 0) >= cfg["min_prim_confidence"]:
                 try:
-                    pf = fit_prims(rec, ev, cfg, rng)
+                    pf = fit_recipe(rec, ev, cfg, rng)
                 except (KeyError, ValueError, TypeError, IndexError) as e:
                     pf = None; r["prim_error"] = f"recipe not usable: {type(e).__name__} {e}"
                 if pf is not None:
                     f, carved = prim_field(pf["prims"], ev, cfg); fields["prim"] = (f, pf)
                     r["prim"] = dict(cost=pf["cost"], init_cost=pf["init_cost"], resid_m=pf["resid_m"], free_pen_m=pf["free_pen_m"], carved_share=round(carved, 3),
-                                     prims=[{k: (round(float(v), 4) if isinstance(v, (float, np.floating)) else v) for k, v in p.items()} for p in pf["prims"]])
+                                     prims=prims_json(pf["prims"]), **{k: pf[k] for k in ("parts", "atoms", "fit", "mirror", "part_problems") if k in pf})
         if "prim" not in fields:                                            # no (usable) VLM recipe: stacked boxes from the evidence alone, kept only if box-like
             ap0 = auto_prims(ev, ev["G"].vox)
             pf = fit_prims(None, ev, cfg, rng, inits=[ap0]) if ap0 else None
@@ -1031,11 +1197,11 @@ def candidates(a):
                 lim = max(cfg["auto_box_resid_m"], 1.2 * al_["resid_m"]) if al_ is not None and al_["resid_m"] is not None else cfg["auto_box_resid_m"]
                 if pf["resid_m"] is not None and pf["resid_m"] <= lim:
                     f, carved = prim_field(pf["prims"], ev, cfg); fields["prim"] = (f, pf); r["prim"].update(carved_share=round(carved, 3),
-                        prims=[{k: (round(float(v), 4) if isinstance(v, (float, np.floating)) else v) for k, v in p.items()} for p in pf["prims"]])
+                        prims=prims_json(pf["prims"]), **{k: pf[k] for k in ("parts", "atoms", "fit", "mirror", "part_problems") if k in pf})
                 else:
                     r["prim"]["rejected"] = f"not box-like: residual {pf['resid_m']} m > {lim:.4f} (max of {cfg['auto_box_resid_m']} and 1.2 x the generated asset's)"
         else:
-            r["prim"]["source"] = "vision-language recipe"
+            r["prim"]["source"] = "vision-language recipe" + (" (part-based)" if "parts" in pf else "")
         files = sorted(f_ for g_ in [a.gen_dir] + (a.extra_gen_dir or []) if g_ for f_ in glob.glob(os.path.join(g_, f"obj{oid}_s*.npz")))
         al = fit_asset(files, ev, cfg, rng) if files else None
         if al is not None:
@@ -1045,37 +1211,17 @@ def candidates(a):
         f, gi = gen_field(al, ev, cfg); fields["gen"] = (f, al); r.setdefault("gen", {}).update(gi)
         sheets = {}
         for name, (f, aux) in fields.items():
-            mm = field_mesh(f, ev, cfg, rng, snap=cfg["plane_snap"] and name == "gen")
-            if mm is None:
+            bt = build_textured(a, name, f, aux, ev, cfg, rng, trn, oid, (s, R, t))
+            if bt is None:
                 r[name]["failed"] = "empty mesh"; continue
-            m, nsnap = mm; L = np.asarray(m.vertices); Nl = np.asarray(m.vertex_normals); Vd = to_ds(fr.met(L)); Nd = fr.vec(Nl) @ R; F = np.asarray(m.faces)
-            col, seen, q, gain = bake(Vd, Nd, F, trn, a.splat_depth_dir, s, cfg, height=lambda Pd_: fr.loc(s * (Pd_ @ R.T) + t)[:, 2])
-            seen &= L[:, 2] > cfg["base_m"]                                  # the contact line photographs as floor: completed from above instead
-            if name == "prim":
-                cid, uv, cls, mats = charts_of(aux["prims"], L, Nl)
-                if cfg["unseen_fill"] == "synth":
-                    col, how, seen = fill_synth(col, seen, q, cid, uv, cls, mats, cfg["texel_m"], cfg, np.random.default_rng(oid), L[:, 2])
-                else:
-                    col, how = fill_same_material(col, seen, cid, uv, cls, mats, cfg["texel_m"])
-            else:
-                col, how = gen_colours(L, col, seen, aux)
-            col = seam_blend(L, col, seen, cfg["seam_m"]); sc = ray_scene(Vd, F)
+            m, nsnap, col, seen, how, L, F, Vd, sc = bt
             num = numeric(sc, F, col, val[:12], a.splat_depth_dir, ev, s, R, t)
             r[name].update(vertices=int(len(L)), planes_snapped=nsnap, seen_share=round(float(seen.mean()), 3), unseen_fill=how, numeric=num,
                            watertight=bool(m.is_watertight), size_m=[round(float(x), 3) for x in np.ptp(L, 0)])
             save_cand(os.path.join(a.dir, "cand", f"obj{oid}_{name}.npz"), m, col, seen, fr, r[name])
-            reals = []; vs_ = val
-            if a.seg_dir:                                                   # sheet photos go to the API: segmented frames without people only
-                vs_ = []
-                for c in vc[::max(1, len(vc) // 40)]:
-                    pm = person_mask(a.seg_dir, c["name"]); SD_ = depth_of(a.splat_depth_dir, c["name"])
-                    if pm is not None and SD_ is not None:
-                        om = obj_mask(c, SD_, ev, s, R, t)
-                        if not (pm & ndimage_dilate(om, 25)).any():
-                            vs_.append((int(om.sum()), c))
-                vs_ = [c for _, c in sorted(vs_, key=lambda x: -x[0])[:12]]   # most of the object visible first
+            reals = []; vs_ = api_views(a, vc, ev, (s, R, t)) if a.seg_dir else val   # sheet photos go to the API: no people
             for c in vs_[:: max(1, len(vs_) // 2)][:2]:
-                SD_ = depth_of(a.splat_depth_dir, c["name"]); real = load_img(c) * (obj_mask(c, SD_, ev, s, R, t)[..., None] if SD_ is not None else 0)
+                SD_ = depth_of(a.splat_depth_dir, c["name"]); real = load_img(c) * (obj_mask(c, SD_, ev, s, R, t, zmin=MASK_Z[0])[..., None] if SD_ is not None else 0)
                 img, mk, _ = render(sc, F, col, c, bg=np.zeros_like(real)); reals.append((real, img, mk))
             nov = [render(sc, F, col, c, floor=(nd, dd, (0.62, 0.62, 0.6), 0.25 / s)) for c in novel_cams(ev, vc[0], s, R, t)] if vc else []
             sheets[name] = (reals, nov)
@@ -1093,7 +1239,105 @@ def candidates(a):
         json.dump({n_: r[n_].get("numeric", {}) for n_ in ("prim", "gen") if n_ in r}, open(os.path.join(a.dir, "cand", f"obj{oid}_numeric.json"), "w"))
         r["seconds"] = round(time.time() - t0)
         print(f"[layers] candidates o{oid}: " + json.dumps({k: v for k, v in r.items() if k != "recipe"}, default=str)[:1500], flush=True)
-    json.dump(rep, open(os.path.join(a.dir, "candidates.json"), "w"), indent=1, default=str)
+    cf = os.path.join(a.dir, "candidates.json")                             # --ids: the other objects' entries are kept
+    if a.ids and os.path.exists(cf):
+        rep = {**{k: v for k, v in json.load(open(cf)).items() if int(k) not in a.ids}, **{str(k): v for k, v in rep.items()}}
+    json.dump(rep, open(cf, "w"), indent=1, default=str)
+
+
+# ------------------------------------------------------------------ render-compare-fix loop (part-based / primitive recipe)
+def better(num, best, cfg):
+    """accept rule of the loop: held-out silhouette IoU up by more than refine_iou_eps, or equal within it and masked PSNR up by
+    more than refine_psnr_eps (tie-break)."""
+    if best is None:
+        return True
+    di = (num.get("iou") or 0) - (best.get("iou") or 0)
+    if di > cfg["refine_iou_eps"]:
+        return True
+    return abs(di) <= cfg["refine_iou_eps"] and (num.get("psnr") or 0) > (best.get("psnr") or 0) + cfg["refine_psnr_eps"]
+
+
+def compare_sheet(path, sc, F, col, views, ev, srt, a, size=256):
+    """rows: REAL photo (object only, on black) | REBUILT (same training camera, on black) | silhouette difference
+    (white both, red only real, blue only rebuilt); last row: the rebuild from behind / above (no photo exists)."""
+    import cv2
+    s, R, t = srt; rows = []
+    for c in views:
+        SD = depth_of(a.splat_depth_dir, c["name"])
+        if SD is None:
+            continue
+        rm = obj_mask(c, SD, ev, s, R, t, zmin=MASK_Z[0]); real = load_img(c) * rm[..., None]; img, mk, th = render(sc, F, col, c, bg=np.zeros_like(real))
+        mk = mk & ~low_hits(c, th, ev, s, R, t); img = img * mk[..., None]
+        dif = np.zeros_like(real); dif[rm & mk] = 1.0; dif[rm & ~mk] = (1.0, 0.15, 0.15); dif[mk & ~rm] = (0.25, 0.45, 1.0); u = rm | mk
+        rows.append(np.hstack([label(crop_to(real, u, size=size), "REAL"), label(crop_to(img, u, size=size), "REBUILT"), label(crop_to(dif, u, size=size), "DIFF")]))
+    if not rows:
+        return False
+    nov = novel_cams(ev, views[0], s, R, t); tiles = []
+    for k_, nm in ((0, "REBUILT behind"), (3, "REBUILT above")):
+        img, mk, _ = render(sc, F, col, nov[k_], bg=np.zeros((nov[k_]["H"], nov[k_]["W"], 3), np.float32)); tiles.append(label(crop_to(img, mk, size=size), nm))
+    rows.append(np.hstack(tiles + [np.zeros_like(tiles[0])]))
+    cv2.imwrite(path, np.vstack(rows)[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 88]); return True
+
+
+def refine(a):
+    """--round 0: build the prim candidate from every first recipe there is (v3 primitives vlm/recipe_obj<id>.json, v4 parts
+    vlm/recipe4_obj<id>.json), keep the best on HELD-OUT views (accept rule `better`); --round k >= 1: build the model's edited
+    recipe (vlm.py fix -> vlm/fix_obj<id>_r<k>.json), keep it only if it beats the current best. Writes the current best to
+    vlm/recipe_best_obj<id>.json (candidates builds that), the comparison sheet the next fix round sends (training views only,
+    no people), and refine/obj<id>.json (history: IoU / PSNR / accepted per round)."""
+    cfg = load_cfg(a); s, R, t = sim3(a.sim3_json); srt = (s, R, t); cams = {c["name"]: c for c in load_cams(a.dataset)}; k = a.round
+    evj = json.load(open(os.path.join(a.dir, "evidence.json"))); rd = os.path.join(a.dir, "refine"); os.makedirs(rd, exist_ok=True); summ = {}
+    for o in evj["objects"]:
+        oid = o["id"]; sf = os.path.join(rd, f"obj{oid}.json")
+        if (a.ids and oid not in a.ids) or not os.path.exists(os.path.join(a.dir, "ev", f"obj{oid}.npz")):
+            continue
+        st = json.load(open(sf)) if os.path.exists(sf) else None
+        if k == 0:
+            tries = [(tg, os.path.join(a.dir, "vlm", f"{pre}_obj{oid}.json")) for tg, pre in (("v3", "recipe"), ("v4", "recipe4"))]
+            tries = [x for x in tries if os.path.exists(x[1])]; st = dict(history=[], best=None)
+        else:
+            if st is None or st.get("best") is None or any(h["round"] == k for h in st["history"]):
+                continue
+            ff = os.path.join(a.dir, "vlm", f"fix_obj{oid}_r{k}.json"); fx = json.load(open(ff)) if os.path.exists(ff) else None
+            if fx is None or fx.get("no_change") or not isinstance(fx.get("recipe"), dict):
+                st["history"].append(dict(round=k, tag="fix", result="no answer" if fx is None else "model: no change", accepted=False))
+                json.dump(st, open(sf, "w"), indent=1); continue
+            rp = os.path.join(rd, f"obj{oid}_r{k}_fix.json"); json.dump(fx["recipe"], open(rp, "w"), indent=1); tries = [("fix", rp)]; chg = [str(x)[:200] for x in (fx.get("changes") or [])][:10]
+        if not tries:
+            continue
+        ev = load_ev(a, oid, cfg); vc = [cams[n_] for n_ in ev["views"] if n_ in cams]; val = vc[cfg["val_every"] // 2::cfg["val_every"]]
+        vn = {c["name"] for c in val}; trn = [c for c in vc if c["name"] not in vn] or vc
+        sv = [c for c in api_views(a, trn, ev, srt)]; sv = sv[::max(1, len(sv) // cfg["refine_views"])][:cfg["refine_views"]]
+        for tag, path in tries:
+            t0 = time.time(); rng = np.random.default_rng(0); row = dict(round=k, tag=tag, recipe=path)
+            if tag == "fix":
+                row["changes"] = chg
+            try:
+                rec = json.load(open(path))
+                if k == 0 and float(rec.get("confidence", 0) or 0) < cfg["min_prim_confidence"]:
+                    raise ValueError(f"confidence {rec.get('confidence')} < {cfg['min_prim_confidence']}")
+                pf = fit_recipe(rec, ev, cfg, rng)
+                if pf is None:
+                    raise ValueError("no usable primitive / part")
+                f, carved = prim_field(pf["prims"], ev, cfg); bt = build_textured(a, "prim", f, pf, ev, cfg, rng, trn, oid, srt)
+                if bt is None:
+                    raise ValueError("empty mesh")
+            except (KeyError, ValueError, TypeError, IndexError, AttributeError) as e:
+                row.update(result=f"not buildable: {type(e).__name__} {str(e)[:200]}", accepted=False); st["history"].append(row); continue
+            m, _, col, seen, how, L, F, Vd, sc = bt; num = numeric(sc, F, col, val[:12], a.splat_depth_dir, ev, s, R, t)
+            sheet = os.path.join(rd, f"obj{oid}_r{k}_{tag}.jpg"); has_sheet = bool(sv) and compare_sheet(sheet, sc, F, col, sv, ev, srt, a)
+            row.update(iou=num["iou"], psnr=num["psnr"], frames=num["frames"], resid_m=pf["resid_m"], free_pen_m=pf["free_pen_m"], parts=pf.get("parts"),
+                       atoms=len(pf["prims"]), carved_share=round(carved, 3), watertight=bool(m.is_watertight), size_m=[round(float(x), 3) for x in np.ptp(L, 0)],
+                       sheet=sheet if has_sheet else None, seconds=round(time.time() - t0), accepted=better(num, st["best"], cfg))
+            if row["accepted"]:
+                st["best"] = row
+            st["history"].append(row)
+        json.dump(st, open(sf, "w"), indent=1, default=str)
+        if st["best"] is not None:
+            json.dump(json.load(open(st["best"]["recipe"])), open(os.path.join(a.dir, "vlm", f"recipe_best_obj{oid}.json"), "w"), indent=1)
+        summ[oid] = {h["tag"] + str(h["round"]): (h.get("iou"), h.get("psnr"), h.get("accepted")) for h in st["history"] if h["round"] == k}
+        print(f"[layers] refine o{oid} round {k}: " + json.dumps(dict(summ[oid], best=None if not st["best"] else (st["best"]["tag"], st["best"]["round"], st["best"]["iou"]))), flush=True)
+    print("REFINE_ROUND " + json.dumps(dict(round=k, objects=summ)), flush=True)
 
 
 # ------------------------------------------------------------------ finalize
@@ -1850,19 +2094,20 @@ def compose(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["evidence", "candidates", "finalize", "floormap", "gate", "compose", "floorviews", "meshviews", "mergeviews", "seedpoints"])
+    ap.add_argument("cmd", choices=["evidence", "refine", "candidates", "finalize", "floormap", "gate", "compose", "floorviews", "meshviews", "mergeviews", "seedpoints"])
     ap.add_argument("--dir", required=True, help="work dir of this run"); ap.add_argument("--cfg-json", default=None, help="the config's object_layers block as JSON")
     ap.add_argument("--objects"); ap.add_argument("--sim3-json"); ap.add_argument("--dataset"); ap.add_argument("--splat-depth-dir"); ap.add_argument("--gen-dir", default=None)
     ap.add_argument("--ids", type=int, nargs="*", default=None, help="debug override: only these objects")
     ap.add_argument("--extra-gen-dir", nargs="*", default=None, help="more generated-asset dirs (e.g. Hunyuan3D-2.1); every seed of every generator is registered");
     ap.add_argument("--train-stats", default=None, help="gate / compose / floorviews: clean_haze.py stats of the --ply (train_max_w): protects the gaussians the training views draw")
     ap.add_argument("--seg-dir", default=None, help="evidence: detect_objects.py segment output (no VLM crop from a frame with a person in it)")
+    ap.add_argument("--missing-crops", action="store_true", help="evidence: only objects without VLM crops / evidence yet (incremental)")
     ap.add_argument("--apply-detection", action="store_true", help="evidence: split / merge clusters as the vision-language detection check says");
     ap.add_argument("--base-ply", default=None, help="floorviews: the input splat (before)"); ap.add_argument("--cloud", default=None)
     ap.add_argument("--sources", nargs="*", default=None, help="mergeviews: DS:weight ..."); ap.add_argument("--real", default=None, help="mergeviews: real frames first"); ap.add_argument("--no-seed", action="store_true")
     ap.add_argument("--subset", type=float, default=1.0, help="seedpoints: share of the training frames kept (cheap tests)"); ap.add_argument("--edgs", default=None); ap.add_argument("--pseudo-weight", type=float, default=0.5); ap.add_argument("--round", type=int, default=1); ap.add_argument("--map"); ap.add_argument("--ply"); ap.add_argument("--out")
     a = ap.parse_args(); os.makedirs(a.dir, exist_ok=True)
-    {"evidence": evidence, "candidates": candidates, "finalize": finalize, "floormap": floormap, "gate": gate, "compose": compose, "floorviews": floorviews, "meshviews": meshviews, "mergeviews": mergeviews, "seedpoints": seedpoints}[a.cmd](a)
+    {"evidence": evidence, "refine": refine, "candidates": candidates, "finalize": finalize, "floormap": floormap, "gate": gate, "compose": compose, "floorviews": floorviews, "meshviews": meshviews, "mergeviews": mergeviews, "seedpoints": seedpoints}[a.cmd](a)
 
 
 if __name__ == "__main__":
