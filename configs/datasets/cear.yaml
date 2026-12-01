@@ -262,9 +262,28 @@ object_layers:
   assets:
     crop_args: "--views 8 --sharp-pow 0.5 --px-pow 0.5 --unsharp 0.6"   # mv_asset_gen.py crops: more, sharper, nearer views for TRELLIS
   vlm:                        # vision-language stage (scripts/object_layers/vlm.py; needs ~/.config/scan2sim/anthropic_key + internet;
-    enable: true              #   without them the generated mesh is used). Prompts: scripts/object_layers/prompts_v3.py
+    enable: true              #   without them the generated mesh is used). Prompts: scripts/object_layers/prompts_v3.py (+ v4)
     model: claude-opus-5-5
     effort: high
     recipe: true              # shape recipe (primitives) + detection check per object
+    recipe_v4: true           # second recipe in the part-based language (prompts_v4.py / parts.py: legs, seat, backrest, star base,
+                              #   panels / frames, A-frame, tapered blocks, rods); round 0 of refine keeps whichever recipe builds better
+    refine: true              # render-compare-fix loop (object_layers.py refine + vlm.py fix): the rebuilt prim candidate rendered
+    refine_rounds: 3          #   at training cameras next to the real cut-out -> edited recipe; accepted only when held-out silhouette
+                              #   IoU improves (> refine_iou_eps, masked PSNR > refine_psnr_eps as tie-break)
     select: true              # choose primitive fit vs generated mesh per object
     review_rounds: 2          # look-and-fix rounds on the assembled mesh scene (0 = off)
+  refine_iou_eps: 0.005
+  refine_psnr_eps: 0.2
+  refine_views: 4             # training views per comparison sheet (no people, held-out views never sent)
+  needles:                    # after compose: needle / pin smoothing (scripts/object_layers/needle_fix.py)
+    enable: true
+    mode: clamp               # (v20d test: clamp objects+floor -0.12 dB on-path, split -0.25, split everywhere -5.6) split: k rounder gaussians along the long axis; clamp: ratio clamped, footprint a*b kept
+    ratio: 4.0                # s_max / s_mid above this is a needle (SOLID_EVAL spike threshold)
+    target: 2.5               # ... reshaped / split to this ratio
+    long_cap_m: 0.0           # > 0: long axis (1 sigma) above this too
+    regions: [objects, floor] # objects (evidence boxes + object_pad_m), floor (within floor_h of the floor plane), all
+    object_pad_m: 0.25
+    floor_h: 0.06
+    split_max: 4
+    min_opacity: 0.02
