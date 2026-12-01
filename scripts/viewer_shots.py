@@ -30,7 +30,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from build_depth_targets import quat_to_R, read_text_model
 
 PC_URL = "https://cdn.jsdelivr.net/npm/playcanvas@2.7.4/build/playcanvas.mjs"
-SUPERSPLAT_URL = "https://superspl.at/editor"
+SUPERSPLAT_URL = "https://superspl.at/editor-standalone"   # 2026-11-24: /editor became a wrapper that probes WebGPU itself
+#   and falls back to /editor-v2 (2.32.5, WebGL) in headless Chromium; WebGPU browsers get /editor-standalone (the 3.x editor)
 BGS = {"black": (0.0, 0.0, 0.0), "grey": (0.5, 0.5, 0.5), "white": (1.0, 1.0, 1.0)}
 HOLE_ALPHA = 0.98
 PAGE = """<!doctype html><html><body style="margin:0;background:#000">
