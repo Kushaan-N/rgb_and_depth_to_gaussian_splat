@@ -6,6 +6,9 @@ any node with internet (login node / short CPU job), never on the GPU path. Offi
            -> <dir>/vlm/recipe_obj<id>.json
   select   per object: candidate sheet (<dir>/cand/obj<id>_sheet.jpg: primitive fit vs generated mesh, real + novel views)
            + numeric check -> <dir>/vlm/select_obj<id>.json
+  fix      render-compare-fix loop (object_layers.py refine): the current best recipe + its comparison sheet
+           (<dir>/refine/obj<id>_r<k>_*.jpg: real cut-out | rebuilt | silhouette difference, training views without people)
+           -> edited recipe <dir>/vlm/fix_obj<id>_r<round>.json (data only: parts.py validates every part)
   review   assembled-scene renders (<dir>/review/round<k>/*.jpg) -> structured edits <dir>/vlm/review_round<k>.json
 
 The API key is read from --key-file only (default ~/.config/scan2sim/anthropic_key); it is never printed, logged, put on a
@@ -17,7 +20,8 @@ from __future__ import annotations
 import argparse, base64, glob, hashlib, json, os, re, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
-import prompts_v3 as PR  # noqa: E402  (versioned prompts: a new version = a new file)
+import importlib  # noqa: E402
+PR = None   # versioned prompts module (prompts_v3 / prompts_v4: a new version = a new file), chosen by --prompts
 
 PRICE = {"claude-opus-5-5": (4.0, 20.0)}          # $ / 1M input, output tokens (claude-api reference, 2026-11)
 
@@ -91,13 +95,15 @@ def ids_of(d, pat):
 def recipe(a):
     c = Client(a); ev = json.load(open(os.path.join(a.dir, "evidence.json")))
     for o in ev["objects"]:
-        i = o["id"]; out = os.path.join(a.dir, "vlm", f"recipe_obj{i}.json")
+        i = o["id"]; out = os.path.join(a.dir, "vlm", f"{a.out_prefix}_obj{i}.json")
+        if a.ids and i not in a.ids:
+            continue
         cut = sorted(glob.glob(os.path.join(a.dir, "vlm_in", f"obj{i}_cut*.jpg")))[:a.max_images]
         if not cut:
             continue
         bx, by = sorted(o["box_m"][:2], reverse=True)
         p = PR.RECIPE.format(n_cut=len(cut), bx=bx, by=by, bz=o["box_m"][2])
-        js = c.ask(f"recipe_obj{i}", p, cut)                                # object cut-outs only: no room context leaves the cluster
+        js = c.ask(f"{a.out_prefix}_obj{i}", p, cut)                                # object cut-outs only: no room context leaves the cluster
         if js is not None:
             json.dump(js, open(out, "w"), indent=1)
 
@@ -105,6 +111,8 @@ def recipe(a):
 def select(a):
     c = Client(a)
     for i in ids_of(os.path.join(a.dir, "cand"), "obj*_sheet.jpg"):
+        if a.ids and i not in a.ids:
+            continue
         num = json.load(open(os.path.join(a.dir, "cand", f"obj{i}_numeric.json")))
         A, B = num.get("prim", {}), num.get("gen", {})
         p = PR.SELECT.format(iou_a=A.get("iou"), psnr_a=A.get("psnr"), iou_b=B.get("iou"), psnr_b=B.get("psnr"))
@@ -112,6 +120,27 @@ def select(a):
         if js is not None and js.get("choice") in ("A", "B", "N"):
             js["candidate"] = {"A": "prim", "B": "gen", "N": "none"}[js["choice"]]
             json.dump(js, open(os.path.join(a.dir, "vlm", f"select_obj{i}.json"), "w"), indent=1)
+
+
+def fix(a):
+    """one round of the render-compare-fix loop for every object with a refine state whose best recipe has a sheet."""
+    c = Client(a); rd = os.path.join(a.dir, "refine"); ev = {o["id"]: o for o in json.load(open(os.path.join(a.dir, "evidence.json")))["objects"]}
+    for i in ids_of(rd, "obj*.json"):
+        sf = os.path.join(rd, f"obj{i}.json")
+        if (a.ids and i not in a.ids) or i not in ev or not re.fullmatch(r"obj\d+\.json", os.path.basename(sf)):
+            continue
+        st = json.load(open(sf)); b = st.get("best"); out = os.path.join(a.dir, "vlm", f"fix_obj{i}_r{a.round}.json")
+        if not b or not b.get("sheet") or not os.path.exists(b["sheet"]) or any(h["round"] >= a.round for h in st["history"] if h["round"] > 0):
+            continue
+        rejected = [h for h in st["history"] if h["round"] > b["round"] and h.get("tag") == "fix" and h.get("iou") is not None]
+        hist = "".join(f"Your edit of round {h['round']} was tried and REJECTED (held-out IoU {h['iou']}, PSNR {h['psnr']} dB; "
+                       f"changes: {'; '.join(h.get('changes', [])[:6]) or 'n/a'}). Try a different correction.\n" for h in rejected)
+        rec = json.load(open(b["recipe"])); bx, by = sorted(ev[i]["box_m"][:2], reverse=True)
+        p = PR.FIX.format(round=a.round, bx=bx, by=by, bz=ev[i]["box_m"][2], recipe=json.dumps(rec, separators=(",", ":")), iou=b.get("iou"), psnr=b.get("psnr"), history=hist)
+        js = c.ask(f"fix_obj{i}_r{a.round}", p, [b["sheet"]], max_tokens=12000)
+        if js is not None:
+            json.dump(js, open(out, "w"), indent=1)
+            print(f"[vlm] fix o{i} r{a.round}: no_change={js.get('no_change')} changes={json.dumps(js.get('changes'))[:300]}", flush=True)
 
 
 def review(a):
@@ -131,7 +160,10 @@ def cost(a):
     uniq = {}
     for r in rows:
         uniq.setdefault(r["key"], r)
-    out = {"calls_logged": len(rows), "api_calls_billed": sum(not r["cached"] for r in rows), "unique_requests": len(uniq),
+    grp = {}
+    for r in uniq.values():                                                 # per stage / loop round (fix_r1, fix_r2, ...)
+        g = re.sub(r"_obj\d+", "", r["tag"]); x = grp.setdefault(g, {"calls": 0, "usd": 0.0}); x["calls"] += 1; x["usd"] = round(x["usd"] + r["usd_if_uncached"], 4)
+    out = {"per_stage": grp, "calls_logged": len(rows), "api_calls_billed": sum(not r["cached"] for r in rows), "unique_requests": len(uniq),
            "input_tokens": sum(r.get("input_tokens", 0) for r in uniq.values()), "output_tokens": sum(r.get("output_tokens", 0) for r in uniq.values()),
            "usd_billed": round(sum(r["usd"] for r in rows), 4), "usd_scene_if_uncached": round(sum(r["usd_if_uncached"] for r in uniq.values()), 4),
            "model": a.model, "prompt_version": PR.VERSION}
@@ -140,13 +172,17 @@ def cost(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["recipe", "select", "review", "cost"]); ap.add_argument("--dir", required=True)
+    ap.add_argument("cmd", choices=["recipe", "select", "fix", "review", "cost"]); ap.add_argument("--dir", required=True)
+    ap.add_argument("--prompts", default="v3", help="prompt module version (prompts_<v>.py)"); ap.add_argument("--out-prefix", default="recipe",
+                    help="recipe: output <dir>/vlm/<prefix>_obj<id>.json (recipe4 = the v4 part-based recipe)")
+    ap.add_argument("--ids", type=int, nargs="*", default=None, help="debug: only these objects")
     ap.add_argument("--model", default="claude-opus-5-5"); ap.add_argument("--effort", default="high")
     ap.add_argument("--key-file", default="~/.config/scan2sim/anthropic_key")
     ap.add_argument("--cache-dir", default=os.path.join(os.environ.get("CEAR_WS", "."), "vlm-cache"))
     ap.add_argument("--max-images", type=int, default=4); ap.add_argument("--max-review-images", type=int, default=12)
     ap.add_argument("--round", type=int, default=1)
-    a = ap.parse_args(); {"recipe": recipe, "select": select, "review": review, "cost": cost}[a.cmd](a)
+    a = ap.parse_args(); global PR; PR = importlib.import_module(f"prompts_{a.prompts}")
+    {"recipe": recipe, "select": select, "fix": fix, "review": review, "cost": cost}[a.cmd](a)
 
 
 if __name__ == "__main__":
