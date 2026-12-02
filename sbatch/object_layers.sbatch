@@ -16,10 +16,14 @@
 #   finalize   final meshes (+ review rounds: vlm.py review -> edits -> finalize), GLB / USD            [CPU, HTTP]
 #   floor      floor texture completed under / behind the objects, flat floor gaussians               [GPU]
 #   compose    background splat + floor + object meshes as surface gaussians -> <E>/<NAME>_layers[_TAG]{,_refaxes}.ply
-#              (+ needle / pin smoothing, object_layers.needles: needle_fix.py; stage `needles` redoes only that step)
+#   clean      scene cleanup of the composed PLY (scene_clean.py): floor rebuild (object_layers.floor_rebuild) + background
+#              cleanup far from the trajectory (object_layers.bg_clean)                                 [GPU]
+#   needles    needle / pin smoothing (object_layers.needles: needle_fix.py) -> <E>/<NAME>_layers[_TAG]{,_refaxes}.ply
+#   bgrefine   background far from the trajectory (object_layers.bg_refine: bg_refine.py): needle clamp, haze, SH damping of
+#              grazing-only gaussians, Difix novel-view distillation of the background rows only (needles then write *_prebg.ply)
 #   eval       live SuperSplat: on-path both sort modes, orbit montages before / after, off-path moves
 #   WHY=... scripts/sub.sh -A pi_donghyunkim_umass_edu -o logs/%x-%j.out sbatch/object_layers.sbatch configs/<seq>.yaml
-# Env: VLM_ENABLE=0 (no API calls at all, cache unused), NAME (input <E>/<NAME>.ply), IN, TAG, REF_NAME (objects / orbit source), ASSET_GEN (asset dir to reuse), STAGES (subset, in
+# Env: COMPOSED / CLEAN_ARGS / CLEAN_STATS / CLEAN_MAP (clean stage, see there), NEEDLES_ENABLE=0|1 (overrides the config), VLM_ENABLE=0 (no API calls at all, cache unused), NAME (input <E>/<NAME>.ply), IN, TAG, REF_NAME (objects / orbit source), ASSET_GEN (asset dir to reuse), STAGES (subset, in
 #      order), IDS (debug: "--ids 3 4"), FORCE=1 (redo from candidates), MOVES, EVERY_OFF. No per-object arguments are needed.
 # The HTTP stages are skipped (cache still used) when the node has no route to the API: run them on a node with internet
 #   STAGES="recipe" bash sbatch/object_layers.sbatch <cfg>      (tiny client, no compute)   and resubmit; every stage is idempotent.
@@ -49,7 +53,7 @@ DATA="$P/onpath/data_orig"; TEST="$P/onpath/test"; RT="$P/viewer_bench/reference
 CLOUD="$P/offpath/depth/lidar_static.ply"; [ -f "$CLOUD" ] || CLOUD="$P/depth_cloud.ply"
 SO=scripts/solidify_unseen.py; OL=scripts/object_layers/object_layers.py; VL=scripts/object_layers/vlm.py; VS=(scripts/viewer_shots.py --engine current)
 MOVES="${MOVES:-0 -0.3 1.0;0 -0.6 1.5}"; EVERY_OFF="${EVERY_OFF:-40}"
-STAGES="${STAGES:-prep detect assets evidence recipe refine candidates select finalize floor compose needles meshes eval}"
+STAGES="${STAGES:-prep detect assets evidence recipe refine candidates select finalize floor compose clean needles bgrefine meshes eval}"
 has() { [[ " $STAGES " == *" $1 "* ]]; }; need() { [ ! -e "$1" ]; }; needt() { [ "${FORCE:-0}" = 1 ] || [ ! -e "$1" ]; }
 hostname; date; (nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null || echo "no GPU"); mkdir -p "$T" "$D" logs
 module load cuda/12.4.1 gcc/9.4.0 2>/dev/null || true; module list 2>&1 | tail -2
@@ -84,6 +88,10 @@ fi
 if has detect && [ "$OBJ" = "$DET" ]; then
   [ -x "$SEGPY" ] || bash env/make_seg_venv.sh
   need "$DD/segment.json" && "$SEGPY" scripts/object_layers/detect_objects.py segment --dataset "$DATA" --out-dir "$DD" --cfg-json "$T/config.json"
+  # additive second pass (object_layers.detect.extra: short prompt, own thresholds) -> $DD/seg_extra, unioned with seg/ by the lift
+  if [ -n "$(get object_layers.detect.extra.objects "")" ]; then
+    need "$DD/segment_extra.json" && "$SEGPY" scripts/object_layers/detect_objects.py segment --extra --dataset "$DATA" --out-dir "$DD" --cfg-json "$T/config.json"
+  fi
   needt "$DET.json" && "$CPUPY" scripts/object_layers/detect_objects.py lift --dataset "$DATA" --out-dir "$DD" --cfg-json "$T/config.json" \
     --splat-depth-dir "$D/depth" --sim3-json "$P/sim3.json" --lidar-objects "$D/objects" --cloud "$CLOUD" --out "$DET" \
     ${PREV_DET:+--prev "$PREV_DET"} | grep -E "DETECT|Error|Traceback" || true
@@ -96,7 +104,8 @@ GEN_ARGS="${GEN_ARGS:-$(get object_layers.assets.crop_args "")}"
 if has assets; then
   [ -x "$MPY" ] || { echo "venv-mv missing: sbatch/mv_venv.sbatch"; exit 1; }
   # incremental: objects without crops yet (new detections in a reused asset dir) get crops + generation; existing ones are reused
-  NEWIDS=""; [ -f "$AG/crops.json" ] && NEWIDS=$("$CPUPY" -c "import json,sys; c={x['id'] for x in json.load(open(sys.argv[1]))}; print(' '.join(str(o['id']) for o in json.load(open(sys.argv[2]))['objects'] if o['id'] not in c))" "$AG/crops.json" "$OBJ.json")
+  # ASSET_IDS="<id> ...": only these objects get crops + generation (e.g. the new ids of an additive re-detection, in a fresh ASSET_GEN dir)
+  NEWIDS="${ASSET_IDS:-}"; [ -z "$NEWIDS" ] && [ -f "$AG/crops.json" ] && NEWIDS=$("$CPUPY" -c "import json,sys; c={x['id'] for x in json.load(open(sys.argv[1]))}; print(' '.join(str(o['id']) for o in json.load(open(sys.argv[2]))['objects'] if o['id'] not in c))" "$AG/crops.json" "$OBJ.json")
   if [ ! -f "$AG/crops.json" ] || [ -n "$NEWIDS" ]; then
     echo "[assets] crops for: ${NEWIDS:-all}"
     "$MPY" scripts/object_priors/mv_asset_gen.py crops --objects "$OBJ" --sim3-json "$P/sim3.json" --dataset "$DATA" \
@@ -134,19 +143,19 @@ fi
 if has candidates; then
   needt "$T/candidates.json" && "$TPY" "$OL" candidates "${COMMON[@]}" ${IDS:-}
 fi
-if has select && vlm_on select; then "$LPY" "$VL" select "${VLM[@]}" || true; fi
+if has select && vlm_on select; then "$LPY" "$VL" select "${VLM[@]}" ${IDS:-} || true; fi
 if has finalize; then
-  "$TPY" "$OL" finalize "${COMMON[@]}" --round 1
+  "$TPY" "$OL" finalize "${COMMON[@]}" --round 1 ${IDS:-}
   NR="$(get object_layers.vlm.review_rounds 2)"
   if vlm_on recipe && [ "$NR" -gt 0 ]; then
     for k in $(seq 1 "$NR"); do
-      "$LPY" "$VL" review "${VLM[@]}" --round "$k" || true
+      "$LPY" "$VL" review "${VLM[@]}" --round "$k" ${IDS:-} || true
       [ -f "$T/vlm/review_round$k.json" ] || break
-      "$TPY" "$OL" finalize "${COMMON[@]}" --round "$((k + 1))"
+      "$TPY" "$OL" finalize "${COMMON[@]}" --round "$((k + 1))" ${IDS:-}
       "$CPUPY" -c "import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get('edits') else 1)" "$T/vlm/review_round$k.json" || break
     done
   fi
-  if [ -x "$LPY" ] && [ -f "$T/vlm/usage.jsonl" ]; then "$LPY" "$VL" cost "${VLM[@]}" && "$TPY" "$OL" finalize "${COMMON[@]}" --round 9 >/dev/null; fi
+  if [ -x "$LPY" ] && [ -f "$T/vlm/usage.jsonl" ]; then "$LPY" "$VL" cost "${VLM[@]}" && "$TPY" "$OL" finalize "${COMMON[@]}" --round 9 ${IDS:-} >/dev/null; fi
 fi
 BG="$T/bg_floor.ply"; [ "$(get object_layers.floor_harm_check 0)" = 1 ] || BG="$T/floor_filled.ply"
 GATE=(--dir "$T" --cfg-json "$T/config.json" --sim3-json "$P/sim3.json" --ply "$IN" --dataset "$DATA" --splat-depth-dir "$D/depth" --train-stats "$T/train_w_in.npz" --cloud "$CLOUD" ${IDS:-})
@@ -167,8 +176,14 @@ if has floor; then
     "$SPY" scripts/fill_harm_ply.py --base "$T/floor_base.ply" --filled "$T/floor_filled.ply" --dataset "$DATA" --out "$BG" | tail -3
   fi
 fi
-NEEDLES="$(get object_layers.needles.enable 0)"; CMPOUT="$OUTPLY"; [ "$NEEDLES" = 1 ] && CMPOUT="${OUTPLY%.ply}_preneedle.ply"
-if has compose; then
+BGR="${BGREFINE_ENABLE:-$(get object_layers.bg_refine.enable 0)}"; FINALPLY="$OUTPLY"; [ "$BGR" = 1 ] && OUTPLY="${FINALPLY%.ply}_prebg.ply"
+NEEDLES="${NEEDLES_ENABLE:-$(get object_layers.needles.enable 0)}"; CMPOUT="$OUTPLY"; [ "$NEEDLES" = 1 ] && CMPOUT="${OUTPLY%.ply}_preneedle.ply"
+# scene cleanup between compose and the needle clamp (scene_clean.py: floor rebuild + background cleanup, config blocks
+# object_layers.floor_rebuild / object_layers.bg_clean); COMPOSED=<ply>: an existing composed PLY (e.g. an earlier TAG's
+# output) is cleaned instead of composing; CLEAN_ARGS: extra scene_clean.py flags (variants: "--steps floor", "--set ...")
+CLEAN=0; { [ "$(get object_layers.floor_rebuild.enable 0)" = 1 ] || [ "$(get object_layers.bg_clean.enable 0)" = 1 ] || [ -n "${CLEAN_ARGS:-}" ]; } && CLEAN=1
+CLEANOUT="$CMPOUT"; [ "$CLEAN" = 1 ] && CMPOUT="${OUTPLY%.ply}_preclean.ply"; [ -n "${COMPOSED:-}" ] && CMPOUT="$COMPOSED"
+if has compose && [ -z "${COMPOSED:-}" ]; then
   MAPA=(); [ -f "$BG" ] || { BG="$IN"; MAPA=(--map "$T/floor_map_inpainted.npz"); }   # no floor stage: discs under the objects only
   [ -f "$T/gate.json" ] || { twstats "$IN" "$T/train_w_in.npz"; "$SPY" "$OL" gate "${GATE[@]}"; }
   twstats "$BG" "$T/train_w_bg.npz"
@@ -186,13 +201,33 @@ if has compose; then
     needt "$CMPOUT" && "$TPY" "$OL" compose --dir "$T" --cfg-json "$T/config.json" --sim3-json "$P/sim3.json" --ply "$BG" "${MAPA[@]}" --train-stats "$T/train_w_bg.npz" --cloud "$CLOUD" ${IDS:-} --out "$CMPOUT"
   fi
 fi
-if { has compose || has needles; } && [ "$NEEDLES" = 1 ] && [ -f "$CMPOUT" ]; then
+if has clean && [ "$CLEAN" = 1 ] && [ -f "$CMPOUT" ]; then
+  # rows compose inserted (meshes, floor under objects) are the last <inserted> rows of the composed PLY: protected
+  LJ="${CMPOUT%.ply}_nofloat_layers.json"; [ -f "$LJ" ] || LJ="${CMPOUT%.ply}_layers.json"
+  PT=$("$CPUPY" -c "import json,sys; print(json.load(open(sys.argv[1]))['inserted'])" "$LJ" 2>/dev/null || echo 0)
+  CMAP="${CLEAN_MAP:-$T/floor_map_inpainted.npz}"; [ -f "$CMAP" ] || CMAP="$IV/floor_map_inpainted.npz"
+  # shellcheck disable=SC2086
+  { has clean && { [ -n "${COMPOSED:-}" ] || needt "$CLEANOUT"; }; } && "$SPY" scripts/object_layers/scene_clean.py --ply "$CMPOUT" --out "$CLEANOUT" --dir "$T" \
+    --map "$CMAP" --dataset "$DATA" --cloud "$CLOUD" --sim3-json "$P/sim3.json" --cfg-json "$T/config.json" --protect-tail "$PT" \
+    --stats "${CLEAN_STATS:-$T/train_w_preclean.npz}" ${CLEAN_ARGS:-} 2>&1 | grep -E "\[clean\]|SCENE_CLEAN|Error|Traceback|error" | cut -c1-1500
+  CMPOUT="$CLEANOUT"
+elif [ "$CLEAN" = 1 ]; then CMPOUT="$CLEANOUT"; fi
+if { has compose || has needles || has clean; } && [ "$NEEDLES" = 1 ] && [ -f "$CMPOUT" ]; then
   # needle / pin smoothing on the composed scene (NEEDLE_ARGS: e.g. "--mode clamp" / "--regions all" for variants)
-  { has needles || needt "$OUTPLY"; } && "$TPY" scripts/object_layers/needle_fix.py --ply "$CMPOUT" --out "$OUTPLY" --dir "$T" --sim3-json "$P/sim3.json" \
+  { has needles || has clean || needt "$OUTPLY"; } && "$TPY" scripts/object_layers/needle_fix.py --ply "$CMPOUT" --out "$OUTPLY" --dir "$T" --sim3-json "$P/sim3.json" \
     --cfg-json "$T/config.json" ${NEEDLE_ARGS:-} | cut -c1-1500
 fi
-if has compose || has needles; then
-  [ -z "$FRAME" ] || { { has needles || needt "${OUTPLY%.ply}_refaxes.ply"; } && "$CPUPY" scripts/sim3_align_splat.py --colmap-model "$P/dataset/sparse/0" \
+if [ "$BGR" = 1 ]; then   # background refinement of the finished scene (BGR_ARGS: extra bg_refine.py flags, e.g. "--steps smooth")
+  [ "$NEEDLES" = 1 ] || OUTPLY="$CMPOUT"                               # no needle step: the composed / cleaned PLY is the input
+  if { has compose || has needles || has clean || has bgrefine; } && [ -f "$OUTPLY" ]; then
+    # shellcheck disable=SC2086
+    { has bgrefine || has needles || has clean || needt "$FINALPLY"; } && "$SPY" scripts/object_layers/bg_refine.py --ply "$OUTPLY" --out "$FINALPLY" --dir "$T" \
+      --dataset "$DATA" --sim3-json "$P/sim3.json" --cfg-json "$T/config.json" --work "$T/bg_refine" ${BGR_ARGS:-} 2>&1 | grep -E "\[bgref\]|\[dfx\]|BG_REFINE|Error|Traceback|error" | grep -v "step " | cut -c1-2000
+  fi
+  OUTPLY="$FINALPLY"
+fi
+if has compose || has needles || has clean || has bgrefine; then
+  [ -z "$FRAME" ] || { { has needles || has clean || has bgrefine || needt "${OUTPLY%.ply}_refaxes.ply"; } && "$CPUPY" scripts/sim3_align_splat.py --colmap-model "$P/dataset/sparse/0" \
     --gt-model "$FRAME" --in-ply "$OUTPLY" --out-ply "${OUTPLY%.ply}_refaxes.ply" | tail -1; }
   ls -la "$OUTPLY"*; md5sum "$OUTPLY" | tee "$T/output.md5"
   # floor-only views behind / above every meshed object, input vs layered background (objects removed in both)
@@ -252,6 +287,16 @@ if [ "$(get object_layers.eval_det_orbit 0)" = 1 ] && [ -f "$OBJ.json" ]; then
   fi
   ODIRS+=("after=$L/orbit_det")
   "$CPUPY" "$SO" montage --dirs "${ODIRS[@]}" --out-dir "$L/orbit_det_montage" --w 360 || true
+fi
+if [ -f "$T/bg_refine/bg_eval/sparse/0/images.txt" ]; then   # background-facing views (bg_refine.py, not used for training): before | [COMPARE] | after
+  BE="$T/bg_refine/bg_eval"; BDIRS=()
+  [ -f "$LI/bg_eval/_viewer.json" ] || "$VPY" "${VS[@]}" --bg black --ply "$IN" --dataset "$BE" --out-dir "$LI/bg_eval" | tail -1; BDIRS+=("before=$LI/bg_eval")
+  if [ -n "${COMPARE:-}" ] && [ -f "$E/${NAME}_layers_${COMPARE}.ply" ]; then
+    [ -f "$L/bg_eval_$COMPARE/_viewer.json" ] || "$VPY" "${VS[@]}" --bg black --ply "$E/${NAME}_layers_${COMPARE}.ply" --dataset "$BE" --out-dir "$L/bg_eval_$COMPARE" | tail -1
+    BDIRS+=("$COMPARE=$L/bg_eval_$COMPARE")
+  fi
+  [ -f "$L/bg_eval/_viewer.json" ] || "$VPY" "${VS[@]}" --bg black --ply "$OUTPLY" --dataset "$BE" --out-dir "$L/bg_eval" | tail -1; BDIRS+=("after=$L/bg_eval")
+  "$CPUPY" "$SO" montage --dirs "${BDIRS[@]}" --out-dir "$L/bg_eval_montage" || true
 fi
 "$SPY" "$SO" eval --ply "before=$IN" "after=$OUTPLY" --orbit "$D/orbit" --objects "$D/objects" --sim3-json "$P/sim3.json" \
   --cloud "$CLOUD" --live "before=$LI/orbit" "after=$L/orbit" --json-out "$L/proxies.json" | tail -1 || true
