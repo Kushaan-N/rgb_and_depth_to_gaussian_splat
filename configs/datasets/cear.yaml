@@ -232,6 +232,8 @@ object_layers:
                               #   meshes draw nearly every seen face -> 0.4-4.5 dB own-frame loss, 10 objects fell back to the splat
   halo_nomesh: true
   halo_nomesh_out_m: 0.06
+  halo_step_w: [0.5, 0.25, 0.12]   # gate step-down before giving an object's halo up (fallback_object_loss_db exceeded): the halo spares
+                              #   gaussians whose training weight is >= w, most aggressive level first; first level within the fallback wins
   skirt_h: 0.06               # evidence: LiDAR points below this height sticking out > skirt_m beyond the footprint of what stands above
   skirt_m: 0.02               #   them are floor noise (they made a floor-coloured plinth under o16 in v19)
   eval_det_orbit: true        # eval: orbit montages around EVERY detected object (before | COMPARE | after), not only the LiDAR ones
@@ -252,6 +254,15 @@ object_layers:
     tall_dilate: 1            # "under something tall" = > tall_share of the 1-cell dilated footprint under structure taller than max_h
     tall_share: 0.02          #   (v20 test: own cells / 25 % admitted only 1.0-1.2 m boxes stored at the workbench, no real reject recovered)
     max_base_h: 0.12          #   ... and an object must stand on the floor (3rd-percentile height below this: not on a desk / shelf board)
+    extra:                    # additive second segmentation pass (-> <detect dir>/seg_extra, unioned with seg/): a short prompt of the
+      objects: [ground robot, cardboard box, toolbox]   # classes the long prompt misses (v22: the parked wheeled robot, cardboard boxes,
+      box_thr: 0.2            #   a toolbox on the floor were never segmented / never voted), at lower thresholds
+      text_thr: 0.2
+    under_clear_m: 0.10       # a component "under something tall" is kept when everything measured over its own cells starts this far
+                              #   above its segmented top (stored under a bench / desk); 0 = off
+    next_to_tall: true        # ... or when the tall structure is only next to it (dilated footprint), not over its own cells
+    keep_prev: true           # with PREV_DET: the earlier detection's objects are kept verbatim (ids, points: meshes / decisions stay),
+                              #   only components that overlap none of them are added as new ids
     clamp_ratio: 0.0          # > 0: LiDAR-grown footprint clamped to the multi-view mask support (grown cells need >= this vote ratio,
                               #   or no camera saw something standing there). OFF: at 0.1 (v20 full run) it cut 30-80 % of the LiDAR
                               #   points of image objects (their amodal backs) -> 0.1 m deep boxes, -3.8 dB on-path
@@ -276,6 +287,59 @@ object_layers:
   refine_iou_eps: 0.005
   refine_psnr_eps: 0.2
   refine_views: 4             # training views per comparison sheet (no people, held-out views never sent)
+  floor_rebuild:              # clean stage (scripts/object_layers/scene_clean.py floor): flat opaque surfel underlay on the measured floor
+    enable: true              #   plane over the free floor cells a camera saw (LiDAR floor minus what stands there), colour from the
+    mode: underlay            #   multi-view floor texture, refit on the training frames; band gaussians that are near-transparent
+    keep_op: 0.05             #   (< keep_op) or needles (> keep_aniso) go, the rest of the splat floor stays on top of the discs; haze
+    keep_flat: 1.0            #   above the band (to haze_h_m): semi-transparent / rainbow / needle gaussians below haze_keep_w training
+    keep_cos: 0.0             #   weight, away from LiDAR returns; kept floor-zone gaussians' SH fitted with an elevated-view penalty.
+    keep_aniso: 6.0           #   v22 smoke (trot, vs v20d): full replace -0.8 dB and blurry; this underlay -0.46 dB, clearly cleaner;
+    haze_op: 0.1              #   cost split: SH penalty -0.38, discs -0.25, removal ~0
+    haze_vd: 0.5
+    haze_keep_w: 0.3
+    haze_h_m: 0.30
+    disc_inset_m: 0.003
+    backing_inset_m: 0.005
+    up_lambda: 1.0
+    up_elev_deg: 30.0
+    fit_iters: 1500
+  bg_clean:                   # clean stage (scene_clean.py bg): far (> far_m horizontally) from every training camera, halo-style
+    enable: false             # v22 smoke (trot): -0.07 dB within total_budget_db, no visible change in the elevated views -> off
+                              #   cleanup of everything: semi-transparent / rainbow / needle / isolated gaussians below keep_w training
+    far_m: 2.0                #   weight; per region_m tile measured on the training frames, stepped down (step_w) above region_budget_db
+    keep_w: 0.25
+    step_w: [0.1, 0.03]
+    region_m: 2.0
+    region_budget_db: 0.3
+    total_budget_db: 0.1        # all regions together (training frames, mean over all)
+  bg_refine:                  # last stage (scripts/object_layers/bg_refine.py, gsplat venv + Difix venv): the BACKGROUND -- farther than
+    enable: true              #   near_m from every training camera (horizontal), above min_h, outside every object box + object_pad_m;
+    near_m: 1.0               #   shelves / desks / walls seen only from far away or at grazing angles. Objects, floor, path area untouched.
+    min_h: 0.06
+    object_pad_m: 0.25
+    needle_ratio: 4.0         # smoothing: needle clamp (s_max / s_mid > needle_ratio -> needle_target, footprint kept)
+    needle_target: 2.5
+    haze_op: 0.05             #   haze: opacity < haze_op AND training blend weight < haze_keep_w -> removed
+    haze_keep_w: 0.1
+    grazing_deg: 75.0         #   SH damping: flat (s_min / s_mid < grazing_flat) gaussians whose every training view is more than
+    grazing_flat: 0.5         #   grazing_deg off their normal, or seen in < min_views views: SH >= 1 x sh_damp (no extrapolated rainbow)
+    sh_damp: 0.25
+    min_views: 2
+    difix: true               # Difix (nvidia/difix_ref) novel-view distillation: n_views cameras near the path, raised to `heights` m
+    n_views: 64               #   above the floor, turned outwards (room centre -> out, +- yaw_jitter_deg), pitched down by `pitches`;
+    heights: [0.45, 0.9, 1.4] #   views whose opaque pixels are >= min_view_bg background are rendered, Difix-cleaned (ref = nearest
+    pitches: [0.0, 15.0, 30.0]  # training frame looking the same way) and distilled into the background rows only: rounds x
+    offset_m: 0.6             #   iters_per_round steps, a real training frame every step, a pseudo view with pseudo_prob at pseudo_weight;
+    yaw_jitter_deg: 50.0      #   pseudo pixels supervised only where opaque (min_alpha), drawn by background gaussians (min_bg_share)
+    min_view_bg: 0.3          #   and not repainted by Difix (|blur(fixed) - blur(render)| <= max_lowfreq_change): no new content
+    rounds: 2
+    iters_per_round: 1000
+    pseudo_prob: 0.3
+    pseudo_weight: 0.5
+    min_alpha: 0.9
+    min_bg_share: 0.9
+    max_lowfreq_change: 0.05
+    n_eval_views: 12          # separate background-facing cameras (<layers>/bg_refine/bg_eval) for the before / after montage
   needles:                    # after compose: needle / pin smoothing (scripts/object_layers/needle_fix.py)
     enable: true
     mode: clamp               # (v20d test: clamp objects+floor -0.12 dB on-path, split -0.25, split everywhere -5.6) split: k rounder gaussians along the long axis; clamp: ratio clamped, footprint a*b kept
