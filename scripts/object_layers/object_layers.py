@@ -36,7 +36,7 @@ DEF = dict(voxel_m=0.005, max_voxels=6e6, margin_m=0.08, cam_max_m=4.0, max_view
            mv_min_share=0.02, mv_feather_px=3, min_face_psnr=20.0, solid_margin_m=0.015, floor_pixel_m=-1.0, backing_m=0.008, backing_sigma=0.7, backing_inset_m=0.0015, shadow_cams=1000, colour_reach_m=0.15, refit_iters=600, max_object_loss_db=2.0, gate_frames=20, base_m=0.02, prefer_prim_iou_tol=0.03, foot_close_m=0.03, foot_grow_m=0.01, photo_tol_m=0.015, rest_m=0.06, auto_box_resid_m=0.012, seam_m=0.02, val_every=6, zone_m=0.03, floor_m=0.012, gauss_sigma=0.9, gauss_thick_m=0.0005, gauss_opacity=0.985,
            floor_close_m=0.25, shadow_reach_m=1.0, strict_gates=False, fallback_object_loss_db=0.0, unseen_fill='synth', synth_patch_m=0.06, synth_z=3.0, synth_q_mult=1.5, synth_contact_m=0.06, shell_m=0.02, extent_cap_m=0.05, zone_mode='sdf', seen_from='splat', inner_keep_m=10.0, local_floor=False, unseen_clear_m=0.10, unseen_clear_min_h=0.05, min_vis_views=2, keep_train_w=0.05, match_unseen_colour=True, vd_refit_iters=400, vd_cone_deg=50.0, vd_lambda=2.0, min_prim_confidence=0.3, plane_snap=True, max_edit_m=0.05, vlm_images=4,
            halo=False, halo_m=0.12, halo_floor_h=0.03, halo_out_m=0.03, halo_min_opacity=0.15, halo_aniso=6.0, halo_vd=0.6, halo_glitter_out_m=0.0, halo_redraw_m=0.0,
-           refine_iou_eps=0.005, mask_floor_m=0.04, refine_psnr_eps=0.2, refine_views=4, halo_lidar_m=0.03, halo_lidar_gap_m=0.05, halo_support_m=0.015, halo_support_op=0.3, halo_nomesh=True, halo_nomesh_out_m=0.06, skirt_h=0.0, skirt_m=0.02, crop_min_cov=0.03, crop_rel_cov=0.5)
+           refine_iou_eps=0.005, mask_floor_m=0.04, refine_psnr_eps=0.2, refine_views=4, halo_lidar_m=0.03, halo_lidar_gap_m=0.05, halo_support_m=0.015, halo_support_op=0.3, halo_nomesh=True, halo_nomesh_out_m=0.06, halo_max_train_w=0.0, halo_step_w=(), skirt_h=0.0, skirt_m=0.02, crop_min_cov=0.03, crop_rel_cov=0.5)
 
 
 # ------------------------------------------------------------------ small helpers
@@ -1355,8 +1355,16 @@ def finalize(a):
     for f in sorted(glob.glob(os.path.join(a.dir, "vlm", "review_round*.json"))):
         for e in json.load(open(f)).get("edits", []):
             edits.setdefault(str(e.get("object")), []).append(dict(e, source=os.path.basename(f)))
-    out = {}; meshes = []
+    out = {}; meshes = []; fj = os.path.join(a.dir, "objects_layers.json")
+    prev = json.load(open(fj)).get("objects", {}) if a.ids and os.path.exists(fj) else {}
     for oid, r in cj.items():
+        if a.ids and int(oid) not in a.ids:                                 # --ids: the other objects keep their final mesh / decision
+            if oid in prev:
+                out[oid] = prev[oid]
+            gf = os.path.join(a.dir, f"obj{oid}.glb")
+            if os.path.exists(os.path.join(a.dir, f"obj{oid}_mesh.npz")) and os.path.exists(gf):
+                meshes.append((oid, trimesh.load(gf, force="mesh", process=False)))
+            continue
         have = [n_ for n_ in ("prim", "gen") if os.path.exists(os.path.join(a.dir, "cand", f"obj{oid}_{n_}.npz"))]
         if not have:
             out[oid] = dict(decision="no mesh (object keeps its splat)"); continue
@@ -1442,6 +1450,8 @@ def finalize(a):
             Vall.append(to_ds(np.asarray(tm.vertices))); Fall.append(np.asarray(tm.faces) + off); Call.append(np.asarray(tm.visual.vertex_colors)[:, :3] / 255.0); off += len(tm.vertices)
         Vall, Fall, Call = np.concatenate(Vall), np.concatenate(Fall), np.concatenate(Call); sc = ray_scene(Vall, Fall); c0 = next(iter(cams.values()))
         for oid, tm in meshes:
+            if a.ids and int(oid) not in a.ids:
+                continue
             ev = load_ev(a, int(oid), cfg); tiles = []
             for k, c in enumerate(novel_cams(ev, c0, s, R, t)):
                 img, mk, _ = render(sc, Fall, Call, c, floor=(nd, dd, (0.62, 0.62, 0.6), 0.25 / s)); tiles.append(label(cv2.resize(img, (480, 360)), f"object {oid}: {('behind', 'behind-left', 'behind-right', 'above')[k]}"))
@@ -1627,9 +1637,9 @@ def layer_rows(a, cfg, v, s, R, t):
     Xm = s * (np.stack([v["x"], v["y"], v["z"]], 1).astype(np.float64) @ R.T) + t; out = []; tw = train_weight(a, len(v))
     if tw is None and cfg["seen_from"] == "splat":
         print("[layers] no training-weight stats for this PLY: splat gaussians the cameras rely on are not protected", flush=True)
-    meshes = [m for m in final_meshes(a.dir) if not getattr(a, "ids", None) or m["id"] in a.ids]
+    allm = final_meshes(a.dir); meshes = [m for m in allm if not getattr(a, "ids", None) or m["id"] in a.ids]
     feats = splat_features(v, s) if cfg["halo"] else None; lt = lidar_tree(a) if cfg["halo"] else (None, None)
-    lt = None if lt[0] is None else lt; sdfs = {m["id"]: mesh_sdf_fn(m, cfg["halo_m"] + 0.02) for m in meshes} if cfg["halo"] else {}
+    lt = None if lt[0] is None else lt; sdfs = {m["id"]: mesh_sdf_fn(m, cfg["halo_m"] + 0.02) for m in allm} if cfg["halo"] else {}   # lazy grids
     a._halo_stats = {}
     for m in meshes:
         Lg = m["fr"].loc(Xm); lo, hi = m["L"].min(0), m["L"].max(0); zn = cfg["zone_m"]
@@ -1655,7 +1665,10 @@ def layer_rows(a, cfg, v, s, R, t):
         if cfg["halo"]:                                                     # object halo: spray / glitter around the object goes, whatever
             hb = (Lg[:, 0] > lo[0] - hp) & (Lg[:, 0] < hi[0] + hp) & (Lg[:, 1] > lo[1] - hp) & (Lg[:, 1] < hi[1] + hp) \
                 & (Lg[:, 2] > cfg["halo_floor_h"]) & (Lg[:, 2] < hi[2] + hp)   # the training views' weight (the mesh's seen faces take over)
-            hm, st = halo_mask(cfg, m, Lg, feats, sdfs[m["id"]], hb, lt, Xm, [(m2, sdfs[m2["id"]]) for m2 in meshes if m2["id"] != m["id"]])
+            hm, st = halo_mask(cfg, m, Lg, feats, sdfs[m["id"]], hb, lt, Xm, [(m2, sdfs[m2["id"]]) for m2 in allm if m2["id"] != m["id"]])   # every meshed
+            # object's surface is protected, also when only some objects are processed (--ids, the gate's / compose's per-level groups)
+            if cfg["halo_max_train_w"] > 0 and tw is not None:            # graded halo (gate step-down): what the training views draw
+                st["tw_spared"] = int((hm & (tw >= cfg["halo_max_train_w"])).sum()); hm &= tw < cfg["halo_max_train_w"]   # above this weight stays
             d_ |= hm; a._halo_stats[m["id"]] = st
         k = ~((m["L"][:, 2] < 0.004) & ((m["N"] @ m["fr"].n) < -0.5))                 # the underside lies on the floor layer: not drawn
         if cfg["seen_from"] == "splat":                                     # only faces no training camera could see become gaussians
@@ -1803,17 +1816,41 @@ def gate(a):
         g = out[str(oid)]
         if cfg["halo"] and cfg["fallback_object_loss_db"] > 0 and g.get("loss_db", 0.0) > cfg["fallback_object_loss_db"]:
             nohalo.append(oid)                                              # step down: the plain (v19-style) composite before the splat
+    ids0 = a.ids
+    for w in sorted(cfg["halo_step_w"] or (), reverse=True):                 # graded step-down (halo_step_w): the halo spares gaussians whose
+        if not nohalo:                                                      # training weight is >= w, most aggressive level first
+            break
+        c2 = dict(cfg, halo_max_train_w=float(w)); a.ids = list(nohalo); still = []
+        for oid in nohalo:
+            df = os.path.join(a.dir, f"obj{oid}_draw.npy")
+            if os.path.exists(df):
+                os.remove(df)                                               # seen-face redraw decided again for this level
+        for oid, m, d_, new, sr in layer_rows(a, c2, v, s, R, t):
+            first = dict(out[str(oid)]); one(oid, m, d_, new, sr); g = out[str(oid)]
+            g["halo_loss_db"] = first.get("halo_loss_db", first.get("loss_db")); g.setdefault("halo_steps", first.get("halo_steps", []))
+            g["halo_steps"].append(dict(max_train_w=float(w), loss_db=g.get("loss_db")))
+            if g.get("loss_db", 0.0) > cfg["fallback_object_loss_db"]:
+                still.append(oid)
+            else:
+                g["halo_max_train_w"] = float(w)
+                print(f"[layers] gate o{oid}: graded halo (training weight < {w}) composite -{g.get('loss_db')} dB <= fallback {cfg['fallback_object_loss_db']}", flush=True)
+        nohalo = still
     if nohalo:
-        c2 = dict(cfg, halo=False); ids0 = a.ids; a.ids = nohalo
+        c2 = dict(cfg, halo=False); a.ids = nohalo
         for oid, m, d_, new, sr in layer_rows(a, c2, v, s, R, t):
             first = dict(out[str(oid)]); one(oid, m, d_, new, sr)
-            out[str(oid)]["halo"] = False; out[str(oid)]["halo_loss_db"] = first.get("loss_db")
+            out[str(oid)]["halo"] = False; out[str(oid)]["halo_loss_db"] = first.get("halo_loss_db", first.get("loss_db"))
+            if "halo_steps" in first:
+                out[str(oid)]["halo_steps"] = first["halo_steps"]
             df = os.path.join(a.dir, f"obj{oid}_draw.npy")
             if os.path.exists(df):
                 os.remove(df)
-            print(f"[layers] gate o{oid}: halo composite -{first.get('loss_db')} dB > fallback {cfg['fallback_object_loss_db']}: no-halo composite -{out[str(oid)]['loss_db']} dB", flush=True)
-        a.ids = ids0
-    json.dump(dict(objects=out, min_face_psnr=cfg["min_face_psnr"]), open(os.path.join(a.dir, "gate.json"), "w"), indent=1)
+            print(f"[layers] gate o{oid}: halo composite -{out[str(oid)]['halo_loss_db']} dB > fallback {cfg['fallback_object_loss_db']}: no-halo composite -{out[str(oid)]['loss_db']} dB", flush=True)
+    a.ids = ids0
+    gfile = os.path.join(a.dir, "gate.json")
+    if ids0 and os.path.exists(gfile):                                      # --ids: only these objects are re-gated, the others' entries stay
+        prev = json.load(open(gfile)).get("objects", {}); prev.update(out); out = prev
+    json.dump(dict(objects=out, min_face_psnr=cfg["min_face_psnr"]), open(gfile, "w"), indent=1)
 
 
 def look_at_cam(c0, eye_d, tgt_d, up_d):
@@ -2045,10 +2082,14 @@ def compose(a):
     gf = os.path.join(a.dir, "gate.json"); gj = json.load(open(gf))["objects"] if os.path.exists(gf) else {}; kept = []
     nh = [int(k) for k, g in gj.items() if g.get("halo") is False] if cfg["halo"] else []
     ids0 = a.ids; allm = [m["id"] for m in final_meshes(a.dir) if not ids0 or m["id"] in ids0]
-    a.ids = [i for i in allm if i not in nh] or [-1]; rows_h = layer_rows(a, cfg, v, s, R, t)
+    gw = {int(k): float(g["halo_max_train_w"]) for k, g in gj.items() if g.get("halo_max_train_w") and g.get("halo") is not False} if cfg["halo"] else {}
+    a.ids = [i for i in allm if i not in nh and i not in gw] or [-1]; rows_h = layer_rows(a, cfg, v, s, R, t); hs = dict(getattr(a, "_halo_stats", {}))
+    rows_g = []
+    for w in sorted(set(gw.values())):                                      # graded halo levels chosen by the gate
+        a.ids = [i for i in allm if gw.get(i) == w]; rows_g += layer_rows(a, dict(cfg, halo_max_train_w=w), v, s, R, t); hs.update(a._halo_stats)
     a.ids = [i for i in allm if i in nh] or [-1]; rows_n = layer_rows(a, dict(cfg, halo=False), v, s, R, t) if nh else []
-    a.ids = ids0
-    for oid, m, d_, new, _ in rows_h + rows_n:
+    a.ids = ids0; a._halo_stats = hs
+    for oid, m, d_, new, _ in rows_h + rows_g + rows_n:
         if gj and not gate_ok(gj.get(str(oid), {}), cfg):
             rep[oid] = dict(decision=f"kept its splat: own training frames -{gj[str(oid)].get('loss_db')} dB (fallback_object_loss_db "
                                      f"{cfg['fallback_object_loss_db']}) / seen-face PSNR {gj[str(oid)].get('face_psnr_mesh')} dB"); continue
