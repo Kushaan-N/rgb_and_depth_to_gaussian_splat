@@ -145,11 +145,11 @@ def fix(a):
 
 def review(a):
     c = Client(a); rd = os.path.join(a.dir, "review", f"round{a.round}")
-    ims = sorted(glob.glob(os.path.join(rd, "*.jpg")))[:a.max_review_images]
+    ims = sorted(f for f in glob.glob(os.path.join(rd, "*.jpg")) if not a.ids or int(re.search(r"obj(\d+)", os.path.basename(f)).group(1)) in a.ids)[:a.max_review_images]
     if not ims:
         print("[vlm] review: no renders", flush=True); return
     fin = json.load(open(os.path.join(a.dir, "objects_layers.json")))
-    objs = "; ".join(f"id {k}: {v.get('size_m')}" for k, v in fin["objects"].items() if v.get("size_m"))
+    objs = "; ".join(f"id {k}: {v.get('size_m')}" for k, v in fin["objects"].items() if v.get("size_m") and (not a.ids or int(k) in a.ids))
     js = c.ask(f"review_round{a.round}", PR.REVIEW.format(objects=objs), ims)
     if js is not None:
         json.dump(js, open(os.path.join(a.dir, "vlm", f"review_round{a.round}.json"), "w"), indent=1)
