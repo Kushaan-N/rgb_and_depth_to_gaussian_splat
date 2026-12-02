@@ -31,7 +31,8 @@ DEF = dict(every=2, objects=["box", "brick", "stack of blocks", "crate", "chair"
            exclude=["table", "desk", "shelf", "cabinet", "door", "wall", "window", "monitor", "floor", "ceiling", "whiteboard"],
            people=["person"], box_thr=0.3, text_thr=0.25, max_box_share=0.35, nms_iou=0.7, erode_px=3, cell_m=0.02, min_h=0.03, max_h=1.2,
            min_height=0.08, min_views=3, min_ratio=0.3, max_depth_m=5.0, min_size=0.08, max_size=2.0, max_dist=3.0, tall_share=0.02,
-           min_points=60, merge_iou=0.05, tall_dilate=1, max_base_h=9.0, clamp_ratio=0.0, prev_match_m=0.2, depth_band_m=0.2, frag_gap_m=0.12, grow_m=0.12, height_slack=1.15, frag_area_m2=0.01, gdino="IDEA-Research/grounding-dino-base", sam="facebook/sam2.1-hiera-large")
+           min_points=60, merge_iou=0.05, tall_dilate=1, max_base_h=9.0, clamp_ratio=0.0, prev_match_m=0.2, depth_band_m=0.2, frag_gap_m=0.12, grow_m=0.12, height_slack=1.15, frag_area_m2=0.01, gdino="IDEA-Research/grounding-dino-base", sam="facebook/sam2.1-hiera-large",
+           extra=None, under_clear_m=0.0, next_to_tall=False, keep_prev=False)
 
 
 def load_cfg(path):
@@ -52,7 +53,14 @@ def segment(a):
     import torch
     from PIL import Image
     from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor, Sam2Model, Sam2Processor
-    cfg = load_cfg(a.cfg_json); dev = "cuda" if torch.cuda.is_available() else "cpu"; od = os.path.join(a.out_dir, "seg"); os.makedirs(od, exist_ok=True)
+    cfg = load_cfg(a.cfg_json); dev = "cuda" if torch.cuda.is_available() else "cpu"
+    if a.extra:                                                             # second, additive pass (detect.extra): a short prompt of the
+        ex = cfg.get("extra") or {}                                         # object classes a long prompt misses, at its own thresholds
+        if not ex.get("objects"):
+            print("DETECT_SEGMENT extra: no detect.extra.objects configured, skipped", flush=True); return
+        cfg = dict(cfg, objects=list(ex["objects"]), box_thr=float(ex.get("box_thr", cfg["box_thr"])), text_thr=float(ex.get("text_thr", cfg["text_thr"])),
+                   exclude=list(ex.get("exclude", cfg["exclude"])))
+    od = os.path.join(a.out_dir, "seg_extra" if a.extra else "seg"); os.makedirs(od, exist_ok=True)
     gp = AutoProcessor.from_pretrained(cfg["gdino"]); gm = AutoModelForZeroShotObjectDetection.from_pretrained(cfg["gdino"]).to(dev).eval()
     sp = Sam2Processor.from_pretrained(cfg["sam"]); sm = Sam2Model.from_pretrained(cfg["sam"]).to(dev).eval()
     vocab = list(cfg["objects"]) + list(cfg["exclude"]) + list(cfg["people"]); text = ". ".join(vocab) + "."
@@ -91,7 +99,7 @@ def segment(a):
             stats[kk] += 1
         if k % 50 == 0:
             print(f"[detect] segment {k}/{len(names)} ({time.time() - t0:.0f}s) {json.dumps(stats)}", flush=True)
-    json.dump(dict(stats, prompt=text, cfg=cfg), open(os.path.join(a.out_dir, "segment.json"), "w"), indent=1)
+    json.dump(dict(stats, prompt=text, cfg=cfg), open(os.path.join(a.out_dir, "segment_extra.json" if a.extra else "segment.json"), "w"), indent=1)
     print("DETECT_SEGMENT " + json.dumps(stats), flush=True)
 
 
@@ -110,7 +118,13 @@ def Pimg_h_cells(Pi, n, d, q=97):
 def load_seg(f):
     z = np.load(f); n, H, W = z["shape"]
     M = np.unpackbits(z["masks"], axis=-1, count=W).astype(bool) if n else np.zeros((0, H, W), bool)
-    return M, z["boxes"], z["scores"], [str(x) for x in z["labels"]], [str(x) for x in z["kinds"]]
+    out = M, z["boxes"], z["scores"], [str(x) for x in z["labels"]], [str(x) for x in z["kinds"]]
+    fx = os.path.join(os.path.dirname(os.path.dirname(f)), "seg_extra", os.path.basename(f))
+    if os.path.basename(os.path.dirname(f)) == "seg" and os.path.exists(fx):     # the additive extra pass (detect.extra) of the same frame
+        M2, B2, S2, L2, K2 = load_seg(fx)
+        if len(M2):
+            out = (np.concatenate([M, M2]) if len(M) else M2, np.concatenate([out[1].reshape(-1, 4), B2.reshape(-1, 4)]), np.concatenate([out[2], S2]), out[3] + L2, out[4] + K2)
+    return out
 
 
 # ------------------------------------------------------------------ lift (CPU)
@@ -193,18 +207,50 @@ def lift(a):
         P_ = lp[f"obj{o['id']}"]; q = gidx(np.stack([P_ @ e1, P_ @ e2], 1)); okq = (q >= 0).all(1) & (q < np.array(shape)).all(1); g = np.zeros(shape, bool); g[q[okq, 0], q[okq, 1]] = True
         lid[o["id"]] = ndimage.binary_dilation(g, iterations=1)
     comps, rej = [], {}
+    cX = gidx(uvX); okX = (cX >= 0).all(1) & (cX < np.array(shape)).all(1) & (hX > 0.02) & (hX < 2.5)
+    fX = np.where(okX, cX[:, 0].clip(0, shape[0] - 1) * shape[1] + cX[:, 1].clip(0, shape[1] - 1), -1)
+
+    def clear_gap(cells, bin_m=0.02, empty=0.03, full=0.1):
+        """LiDAR occupancy profile over the component's own cells: (gap start, gap end) heights when the column holds something
+        from the floor up (>= min_height), then an empty band of >= under_clear_m (< `empty` of the cells occupied), then
+        structure again (>= `full` of the cells): a thing stored under a bench / desk. None otherwise."""
+        fl = cells.ravel(); sel = (fX >= 0) & fl[fX.clip(0)]
+        if not sel.any():
+            return None
+        nb = int(2.5 / bin_m) + 1; b = (hX[sel] / bin_m).astype(int).clip(0, nb - 1); key = np.unique(b * fl.size + fX[sel])
+        occ = np.bincount(key // fl.size, minlength=nb) / max(int(cells.sum()), 1); b0 = int(round(cfg["min_height"] / bin_m)); run = int(np.ceil(cfg["under_clear_m"] / bin_m))
+        if occ[:b0 + 1].max() < full:
+            return None                                                     # nothing standing on the floor here
+        k = b0
+        while k < nb and occ[k] >= empty:
+            k += 1
+        e = k
+        while e < nb and occ[e] < empty:
+            e += 1
+        if e - k >= run and e < nb and occ[e:].max() >= full:
+            return float(k * bin_m), float(e * bin_m)
+        return None
+
     for kk in range(1, nl + 1):
         cells = lab == kk; ii, jj = np.nonzero(cells)
         if not len(ii):
             continue                                                        # merged into a neighbour
         span = np.array([np.ptp(ii) + 1, np.ptp(jj) + 1]) * cell; diag = float(np.hypot(*span))
-        cuv = lo + (np.array([ii.mean(), jj.mean()]) + 0.5) * cell; why = None
+        cuv = lo + (np.array([ii.mean(), jj.mean()]) + 0.5) * cell; why = None; under = None
+        gtop = clear_gap(cells) if cfg["under_clear_m"] > 0 else None
         if not (cfg["min_size"] <= diag <= cfg["max_size"]):
             why = f"size {diag:.2f} m"
         elif ptree.query(cuv)[0] > cfg["max_dist"]:
             why = "far from the path"
         elif ((ndimage.binary_dilation(cells, iterations=cfg["tall_dilate"]) if cfg["tall_dilate"] else cells) & tall).sum() > cfg["tall_share"] * cells.sum():
             why = "under something tall (furniture / structure)"
+            own = (cells & tall).sum() <= cfg["tall_share"] * cells.sum()
+            if gtop is not None:
+                why = None; under = f"under structure (clear gap {gtop[0]:.2f}-{gtop[1]:.2f} m)"   # stored under a bench / desk
+            elif own and cfg["next_to_tall"]:
+                why = None; under = "next to tall structure"                 # beside a shelf / cabinet, nothing tall over its own cells
+            else:
+                why += f" (own tall share {(cells & tall).sum() / cells.sum():.2f}, no clear gap)"
         # amodal extent: the image votes cover what the cameras segmented (edges below the vote ratio are cut); the LiDAR
         # occupancy components touching the votes (within grow_m of them, not larger than max_size) give the full footprint
         fd = ndimage.binary_dilation(cells, iterations=1); near = ndimage.binary_dilation(cells, iterations=max(1, int(round(cfg["grow_m"] / cell))))
@@ -217,12 +263,16 @@ def lift(a):
             # clamp_ratio of the frames that saw something standing there segmented an object there, or when the cameras
             # never saw it standing (amodal back side: LiDAR only) -- no growth into what the cameras saw as not-this-object
             fd = ndimage.binary_dilation(cells, iterations=1) | (fd & ((ratio >= cfg["clamp_ratio"]) | (occ_v < cfg["min_views"])))
+        if gtop is not None:                                                # under furniture the LiDAR components connect to its legs /
+            fd = ndimage.binary_dilation(cells, iterations=2)               # top: the segmented footprint (+2 cells) only
         li = bidx[fd[bi[:, 0], bi[:, 1]]]; Pl = X[li]
         Pi = Pimg[fd[Pimg_ij[:, 0].clip(0, shape[0] - 1), Pimg_ij[:, 1].clip(0, shape[1] - 1)]] if len(Pimg) else np.zeros((0, 3))
         # nothing above what the cameras segmented: the grown LiDAR components may touch furniture (a desk leg next to a stack)
         hi_ = Pimg_h_cells(Pimg[cells[Pimg_ij[:, 0].clip(0, shape[0] - 1), Pimg_ij[:, 1].clip(0, shape[1] - 1)]] if len(Pimg) else Pimg, n, d)
         if hi_ is not None:
             Pl = Pl[Pl @ n + d <= hi_ * cfg["height_slack"] + 0.03]
+        if gtop is not None:                                                # under a bench: the object ends where the clear gap starts
+            Pl = Pl[Pl @ n + d <= gtop[0] + 0.02]; Pi = Pi[Pi @ n + d <= gtop[0] + 0.02]
         P_ = Pl if len(Pl) >= cfg["min_points"] else np.concatenate([Pl, Pi])
         hh = float(np.percentile(P_ @ n + d, 99)) if len(P_) else 0.0
         if why is None and (len(P_) < cfg["min_points"] or hh < cfg["min_height"]):
@@ -238,9 +288,30 @@ def lift(a):
         if why:
             rej[kk] = dict(why=why, centre_uv=np.round(cuv, 2).tolist(), label=label); continue
         ov = {oid: float((g & cells).sum() / max((g | cells).sum(), 1)) for oid, g in lid.items()}
-        comps.append(dict(cells=cells, P=P_, lidar_pts=int(len(Pl)), label=label, overlap=ov, views=int(obj_v[cells].max()), ratio=round(float(ratio[cells].mean()), 2), span=span, h=hh))
+        comps.append(dict(cells=cells, P=P_, lidar_pts=int(len(Pl)), label=label, overlap=ov, views=int(obj_v[cells].max()), ratio=round(float(ratio[cells].mean()), 2), span=span, h=hh,
+                          **({"placement": under} if under else {})))
     # merge
     objs, pts, used = [], {}, {}
+    if cfg["keep_prev"] and getattr(a, "prev", None):
+        # additive re-detection: every object of the earlier detection is kept VERBATIM (id, points, metadata: its assets, recipes,
+        # meshes and decisions stay valid); a component overlapping one of them is that object; only the rest become new objects
+        pj = json.load(open(a.prev + ".json")); pz = np.load(a.prev + ".npz"); prev_cells = {}
+        for o in pj["objects"]:
+            P_ = pz[f"obj{o['id']}"]; pts[f"obj{o['id']}"] = P_; objs.append(dict(o))
+            q = gidx(np.stack([P_ @ e1, P_ @ e2], 1)); okq = (q >= 0).all(1) & (q < np.array(shape)).all(1); g = np.zeros(shape, bool); g[q[okq, 0], q[okq, 1]] = True
+            prev_cells[o["id"]] = ndimage.binary_dilation(g, iterations=1)
+        nid = 1 + max([o["id"] for o in pj["objects"]], default=-1); new_ids = []
+        for ci, cp in enumerate(comps):
+            hit = [oid for oid, g in prev_cells.items() if (g & cp["cells"]).sum() > cfg["merge_iou"] * cp["cells"].sum()]
+            if hit:
+                continue
+            P_ = cp["P"]; pts[f"obj{nid}"] = P_.astype(np.float64); new_ids.append(nid)
+            objs.append(dict(id=nid, points=int(len(P_)), footprint_m=np.round(cp["span"], 3).tolist(), height_m=round(cp["h"], 3), centre_m=np.round(P_.mean(0), 4).tolist(),
+                             source="image", label=cp["label"], image_views=cp["views"], vote_ratio=cp["ratio"], lidar_points=cp["lidar_pts"], added=True,
+                             **({"placement": cp["placement"]} if "placement" in cp else {})))
+            nid += 1
+        meta = dict(meta, objects=[]); lp = {}
+        print(f"[detect] additive: {len(pj['objects'])} earlier objects kept verbatim, new ids {new_ids}", flush=True)
     for o in meta["objects"]:
         hit = [ci for ci, cp in enumerate(comps) if cp["overlap"].get(o["id"], 0) > cfg["merge_iou"]]
         src = "lidar+image" if hit else "lidar"
@@ -251,7 +322,7 @@ def lift(a):
     nid = 1 + max([o["id"] for o in meta["objects"]], default=-1)
     # stable ids across re-runs (--prev: an earlier detection): an image object whose centre lies within prev_match_m of an
     # earlier image object keeps that id (its assets / review stay valid); new ones are numbered after every earlier id
-    prev = [o for o in json.load(open(a.prev + ".json"))["objects"] if o.get("source") == "image"] if getattr(a, "prev", None) else []
+    prev = [o for o in json.load(open(a.prev + ".json"))["objects"] if o.get("source") == "image"] if getattr(a, "prev", None) and not cfg["keep_prev"] else []
     pid = {}; taken = set()
     if prev:
         nid = max(nid, 1 + max(o["id"] for o in json.load(open(a.prev + ".json"))["objects"]))
@@ -261,7 +332,7 @@ def lift(a):
             if dd <= cfg["prev_match_m"] and ci not in pid and oid not in taken:
                 pid[ci] = oid; taken.add(oid)
     for ci, cp in enumerate(comps):
-        if ci in used:
+        if ci in used or (cfg["keep_prev"] and getattr(a, "prev", None)):
             continue
         P_ = cp["P"]; oid = pid.get(ci)
         if oid is None:
@@ -321,7 +392,9 @@ def main():
     ap.add_argument("--cfg-json", default=None, help="the config's object_layers block as JSON (uses its `detect` sub-block)")
     ap.add_argument("--splat-depth-dir"); ap.add_argument("--sim3-json"); ap.add_argument("--lidar-objects", help="find_objects.py output prefix")
     ap.add_argument("--cloud"); ap.add_argument("--out", help="merged objects prefix")
-    ap.add_argument("--prev", default=None, help="lift: an earlier detection prefix: image objects at the same place keep their ids")
+    ap.add_argument("--prev", default=None, help="lift: an earlier detection prefix: image objects at the same place keep their ids (detect.keep_prev: "
+                    "every earlier object kept verbatim, only new ones added)")
+    ap.add_argument("--extra", action="store_true", help="segment: the additive second pass of detect.extra -> <out-dir>/seg_extra")
     a = ap.parse_args(); os.makedirs(a.out_dir, exist_ok=True)
     {"segment": segment, "lift": lift}[a.cmd](a)
 
