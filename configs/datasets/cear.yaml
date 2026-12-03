@@ -340,6 +340,25 @@ object_layers:
     min_bg_share: 0.9
     max_lowfreq_change: 0.05
     n_eval_views: 12          # separate background-facing cameras (<layers>/bg_refine/bg_eval) for the before / after montage
+    steps: [smooth, glitter, near, difix]   # glitter / near run when near.enable
+    near:                     # near tier (v24): everything that is not background -- near the path, object margins, floor band -- except
+      enable: true            #   the object meshes' surfaces (within mesh_keep_m of a final mesh vertex). speckle_diag.py on v23: the
+      mesh_keep_m: 0.006      #   colourful speckle is SMALL (s_max < 6 mm), OPAQUE, weakly supported (training weight < 0.1 / < 3 views)
+      glitter_smax_m: 0.006   #   gaussians -- not low-opacity haze, not SH swing, not needles. glitter (near tier + background): such
+      glitter_tw: 0.1         #   gaussians whose base colour is > glitter_dev from their reliable neighbourhood (within glitter_nb_m) take
+      glitter_min_views: 3    #   that colour, SH >= 1 dropped; without any reliable neighbour and > lidar_m from LiDAR: removed
+      glitter_dev: 0.12
+      glitter_nb_m: 0.04
+      lidar_m: 0.03
+      needle_ratio: 6.0       # near: needles above this, training weight < needle_tw, off the LiDAR -> removed
+      needle_tw: 0.1
+      grazing_deg: 75.0       # near: SH x sh_damp for grazing-only gaussians only
+      sh_damp: 0.25
+      n_views: 48             # Difix: inward-looking elevated views (heights / pitches), near-tier + background rows trainable, pseudo
+      heights: [0.9, 1.4]     #   loss weight pseudo_weight (real training frames every step anchor everything)
+      pitches: [20.0, 35.0]
+      min_view: 0.2
+      pseudo_weight: 0.2
   needles:                    # after compose: needle / pin smoothing (scripts/object_layers/needle_fix.py)
     enable: true
     mode: clamp               # (v20d test: clamp objects+floor -0.12 dB on-path, split -0.25, split everywhere -5.6) split: k rounder gaussians along the long axis; clamp: ratio clamped, footprint a*b kept
