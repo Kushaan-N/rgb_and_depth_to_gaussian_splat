@@ -32,7 +32,7 @@ DEF = dict(every=2, objects=["box", "brick", "stack of blocks", "crate", "chair"
            people=["person"], box_thr=0.3, text_thr=0.25, max_box_share=0.35, nms_iou=0.7, erode_px=3, cell_m=0.02, min_h=0.03, max_h=1.2,
            min_height=0.08, min_views=3, min_ratio=0.3, max_depth_m=5.0, min_size=0.08, max_size=2.0, max_dist=3.0, tall_share=0.02,
            min_points=60, merge_iou=0.05, tall_dilate=1, max_base_h=9.0, clamp_ratio=0.0, prev_match_m=0.2, depth_band_m=0.2, frag_gap_m=0.12, grow_m=0.12, height_slack=1.15, frag_area_m2=0.01, gdino="IDEA-Research/grounding-dino-base", sam="facebook/sam2.1-hiera-large",
-           extra=None, under_clear_m=0.0, next_to_tall=False, keep_prev=False)
+           extra=None, under_clear_m=0.0, next_to_tall=False, keep_prev=False, panel_share=1.0, panel_h_m=1.2)
 
 
 def load_cfg(path):
@@ -218,7 +218,15 @@ def lift(a):
         if not sel.any():
             return None
         nb = int(2.5 / bin_m) + 1; b = (hX[sel] / bin_m).astype(int).clip(0, nb - 1); key = np.unique(b * fl.size + fX[sel])
-        occ = np.bincount(key // fl.size, minlength=nb) / max(int(cells.sum()), 1); b0 = int(round(cfg["min_height"] / bin_m)); run = int(np.ceil(cfg["under_clear_m"] / bin_m))
+        ncell = max(int(cells.sum()), 1)
+        if cfg["panel_share"] < 1.0:
+            # vertical panels (a shelf's back / side, a cabinet wall) occupy their columns at nearly every height and hide the gap
+            # above a box in the compartment: columns occupied in >= panel_share of the bins up to panel_h_m are left out
+            col, cnt = np.unique(key[(key // fl.size) <= int(cfg["panel_h_m"] / bin_m)] % fl.size, return_counts=True)
+            panel = col[cnt >= cfg["panel_share"] * int(cfg["panel_h_m"] / bin_m)]
+            if len(panel):
+                key = key[~np.isin(key % fl.size, panel)]; ncell = max(ncell - len(panel), 1)
+        occ = np.bincount(key // fl.size, minlength=nb) / ncell; b0 = int(round(cfg["min_height"] / bin_m)); run = int(np.ceil(cfg["under_clear_m"] / bin_m))
         if occ[:b0 + 1].max() < full:
             return None                                                     # nothing standing on the floor here
         k = b0
