@@ -222,7 +222,7 @@ if [ "$BGR" = 1 ]; then   # background refinement of the finished scene (BGR_ARG
   if { has compose || has needles || has clean || has bgrefine; } && [ -f "$OUTPLY" ]; then
     # shellcheck disable=SC2086
     { has bgrefine || has needles || has clean || needt "$FINALPLY"; } && "$SPY" scripts/object_layers/bg_refine.py --ply "$OUTPLY" --out "$FINALPLY" --dir "$T" \
-      --dataset "$DATA" --sim3-json "$P/sim3.json" --cfg-json "$T/config.json" --work "$T/bg_refine" ${BGR_ARGS:-} 2>&1 | grep -E "\[bgref\]|\[dfx\]|BG_REFINE|Error|Traceback|error" | grep -v "step " | cut -c1-2000
+      --dataset "$DATA" --sim3-json "$P/sim3.json" --cfg-json "$T/config.json" --work "$T/bg_refine" --cloud "$CLOUD" ${BGR_ARGS:-} 2>&1 | grep -E "\[bgref\]|\[dfx\]|BG_REFINE|Error|Traceback|error" | grep -v "step " | cut -c1-2000
   fi
   OUTPLY="$FINALPLY"
 fi
