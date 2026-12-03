@@ -36,7 +36,13 @@ DEF = dict(enable=False, near_m=1.0, min_h=0.06, object_pad_m=0.25,
            stats_every=1, difix=True, n_views=64, heights=[0.45, 0.9, 1.4], pitches=[0.0, 15.0, 30.0], offset_m=0.6, yaw_jitter_deg=50.0,
            min_view_bg=0.3, rounds=2, iters_per_round=1000, pseudo_prob=0.3, pseudo_weight=0.5, min_alpha=0.9, max_lowfreq_change=0.05,
            blur_px=4.0, min_bg_share=0.9, min_valid=0.1, display_scale="1.5:4", eval_display_scale=1.8, lr_mult=1.0, means_lr=1.6e-5,
-           opacity_lr=0.025, ssim_lambda=0.2, warmup=200, timestep=199, n_eval_views=12, seed=0, log_every=250)
+           opacity_lr=0.025, ssim_lambda=0.2, warmup=200, timestep=199, n_eval_views=12, seed=0, log_every=250, steps=["smooth", "difix"])
+# near tier (v24): everything that is NOT background (near the path, object margins, floor band) except the object meshes'
+# surfaces (within mesh_keep_m of a final mesh vertex: inserted mesh rows + the splat's own seen object surface)
+NEAR_DEF = dict(enable=False, mesh_keep_m=0.006, glitter_smax_m=0.006, glitter_tw=0.1, glitter_min_views=3, glitter_dev=0.12,
+                glitter_nb_m=0.04, glitter_k=16, lidar_m=0.03, needle_ratio=6.0, needle_tw=0.1, grazing_deg=75.0, grazing_flat=0.5,
+                sh_damp=0.25, n_views=48, heights=[0.9, 1.4], pitches=[20.0, 35.0], offset_m=0.6, yaw_jitter_deg=60.0, min_view=0.2,
+                pseudo_weight=0.2)
 
 
 def sim3(path):
@@ -110,19 +116,86 @@ def smooth(cfg, p, bg, st, info):
     return {k: v[keep] for k, v in p.items()}, keep.cpu().numpy()
 
 
-def make_views(cfg, geo, s, R, t, n_views, seed, cam):
+def near_mask(a, cfg, Xm, bg):
+    """near tier rows: not background, farther than mesh_keep_m from every final object-mesh vertex. -> bool, mesh distance"""
+    from scipy.spatial import cKDTree
+    V = [np.load(f)["V"] for f in sorted(glob.glob(os.path.join(a.dir, "obj*_mesh.npz")))]
+    dm = cKDTree(np.concatenate(V)).query(Xm, distance_upper_bound=1.0)[0] if V else np.full(len(Xm), np.inf)
+    return ~bg & (dm > cfg["near"]["mesh_keep_m"]), dm
+
+
+def lidar_dist(a, Xm):
+    from plyfile import PlyData
+    from scipy.spatial import cKDTree
+    if not a.cloud or not os.path.exists(a.cloud):
+        return np.zeros(len(Xm))                                            # no LiDAR: everything counts as LiDAR-supported (nothing removed)
+    c = PlyData.read(a.cloud)["vertex"].data; L = np.stack([c["x"], c["y"], c["z"]], 1).astype(np.float64)
+    L = L[np.unique(np.floor(L / 0.01).astype(np.int64), axis=0, return_index=True)[1]]
+    return cKDTree(L).query(Xm, distance_upper_bound=1.0)[0]
+
+
+def glitter(cfg, p, rows, st, Xm, dlid, s, info):
+    """glitter (speckle_diag.py, v23: the speckle makers are SMALL, OPAQUE gaussians with little training support -- not low-opacity
+    haze, not SH swing): small (s_max < glitter_smax_m) and weakly supported (training weight < glitter_tw or < glitter_min_views views)
+    gaussians whose base colour deviates from their reliable neighbourhood (opacity x area weighted mean of the gaussians within
+    glitter_nb_m that are not candidates) by > glitter_dev get that neighbourhood colour and no view-dependent part; candidates with
+    no reliable neighbour that are also farther than lidar_m from every LiDAR return are removed (LiDAR-protected)."""
+    import torch
+    from scipy.spatial import cKDTree
+    nc = cfg["near"]; C0_ = C0; dev = p["means"].device
+    op = torch.sigmoid(p["opacities"]).cpu().numpy(); sc = p["scales"].exp().cpu().numpy(); smax = s * sc.max(1)
+    rgb = np.clip(0.5 + C0_ * p["sh0"][:, 0].cpu().numpy(), 0, 1)
+    weak = (st["train_max_w"] < nc["glitter_tw"]) | (st["nviews"] < nc["glitter_min_views"])
+    cand = rows & (smax < nc["glitter_smax_m"]) & weak
+    rel = ~cand & (op > 0.3) & ((smax >= nc["glitter_smax_m"]) | (st["train_max_w"] >= nc["glitter_tw"]))
+    ri = np.nonzero(rel)[0]; ci = np.nonzero(cand)[0]; tr = cKDTree(Xm[ri])
+    dd, jj = tr.query(Xm[ci], k=nc["glitter_k"], distance_upper_bound=nc["glitter_nb_m"]); ok = np.isfinite(dd)
+    jj = np.where(ok, jj, 0); w = np.where(ok, op[ri[jj]] * smax[ri[jj]] ** 2, 0.0); ws = w.sum(1)
+    nb = (w[..., None] * rgb[ri[jj]]).sum(1) / np.maximum(ws, 1e-12)[:, None]
+    has = ws > 0; dev_ = np.abs(rgb[ci] - nb).max(1)
+    fix = has & (dev_ > nc["glitter_dev"]); rm = ~has & (dlid[ci] > nc["lidar_m"])
+    fi = ci[fix]; sh0 = p["sh0"].clone(); sh0[torch.tensor(fi, device=dev), 0] = torch.tensor((nb[fix] - 0.5) / C0_, device=dev, dtype=sh0.dtype)
+    p["sh0"] = sh0
+    if p["shN"].shape[1] and len(fi):
+        shN = p["shN"].clone(); shN[torch.tensor(fi, device=dev)] = 0; p["shN"] = shN
+    keep = np.ones(len(op), bool); keep[ci[rm]] = False
+    info.update(glitter_candidates=int(cand.sum()), glitter_recoloured=int(fix.sum()), glitter_removed=int(rm.sum()),
+                glitter_candidates_ok=int((has & ~fix).sum()))
+    print("[bgref] glitter " + json.dumps(info), flush=True)
+    kt = torch.tensor(keep, device=dev)
+    return {k: v[kt] for k, v in p.items()}, keep
+
+
+def near_smooth(cfg, p, near, st, dlid, info):
+    """near tier, gentle: SH damping for grazing-only gaussians (all views > grazing_deg off the normal) only; needles above
+    needle_ratio with training weight < needle_tw and farther than lidar_m from LiDAR removed."""
+    import torch
+    nc = cfg["near"]; dev = p["means"].device; nt = torch.tensor(near, device=dev)
+    sc = p["scales"].exp(); ss = sc.sort(1).values; op = torch.sigmoid(p["opacities"])
+    fl = torch.tensor(st["flat"], device=dev); cm = torch.tensor(st["cos_max"], device=dev); tw = torch.tensor(st["train_max_w"], device=dev)
+    graz = nt & (fl < nc["grazing_flat"]) & (cm < float(np.cos(np.radians(nc["grazing_deg"]))))
+    if p["shN"].shape[1]:
+        p["shN"] = torch.where(graz[:, None, None], p["shN"] * nc["sh_damp"], p["shN"])
+    ndl = nt & (ss[:, 2] / ss[:, 1].clamp_min(1e-12) > nc["needle_ratio"]) & (tw < nc["needle_tw"]) & (op >= 0.02) & torch.tensor(dlid > nc["lidar_m"], device=dev)
+    info.update(near_rows=int(nt.sum()), near_sh_damped=int(graz.sum()), near_needles_removed=int(ndl.sum()))
+    print("[bgref] near " + json.dumps(info), flush=True)
+    keep = ~ndl
+    return {k: v[keep] for k, v in p.items()}, keep.cpu().numpy()
+
+
+def make_views(cfg, geo, s, R, t, n_views, seed, cam, inward=False):
     """background-facing virtual cameras -> [(name, cam, c2w dataset frame)] (metric construction, see the module docstring)."""
     rng = np.random.default_rng(seed); n, d, e1, e2, Cm = geo["n"], geo["d"], geo["e1"], geo["e2"], geo["Cm"]
     F = Cm - (Cm @ n + d)[:, None] * n; c0 = F.mean(0); out = []
     for k in range(n_views):
         b = F[rng.integers(len(F))]; ang = rng.uniform(0, 2 * np.pi); rr = cfg["offset_m"] * np.sqrt(rng.uniform())
         b = b + rr * (np.cos(ang) * e1 + np.sin(ang) * e2); hgt = float(rng.choice(cfg["heights"])); C = b + hgt * n
-        ow = b - c0; ow = ow - (ow @ n) * n; yaw = np.arctan2(ow @ e2, ow @ e1) if np.linalg.norm(ow) > 0.2 else rng.uniform(-np.pi, np.pi)
+        ow = (c0 - b) if inward else (b - c0); ow = ow - (ow @ n) * n; yaw = np.arctan2(ow @ e2, ow @ e1) if np.linalg.norm(ow) > 0.2 else rng.uniform(-np.pi, np.pi)
         yaw += np.radians(rng.uniform(-cfg["yaw_jitter_deg"], cfg["yaw_jitter_deg"])); hz = np.cos(yaw) * e1 + np.sin(yaw) * e2
         pk = np.radians(float(rng.choice(cfg["pitches"]))); f = np.cos(pk) * hz - np.sin(pk) * n
         right = np.cross(f, n); right /= np.linalg.norm(right); down = np.cross(f, right); Rm = np.stack([right, down, f], 1)
         c2w = np.eye(4); c2w[:3, :3] = R.T @ Rm; c2w[:3, 3] = R.T @ (C - t) / s
-        out.append((f"bgv_{seed}_{k:03d}.png", cam, c2w))
+        out.append((f"{'nrv' if inward else 'bgv'}_{seed}_{k:03d}.png", cam, c2w))
     return out
 
 
@@ -146,15 +219,19 @@ def share_params(p, bgt):
     return q
 
 
-def difix_distill(a, cfg, p, bg, geo, s, R, t, fr, deg, dev, info):
+def difix_distill(a, cfg, p, bg, geo, s, R, t, fr, deg, dev, info, near=None):
     import torch
     from finetune_ply_viewer import ViewerRaster, cam_args, to_t, save_png
     from refine_poses_gsplat import load_rgb, psnr, ssim
     from diffix_refine import make_masks, nearest_train, run_difix
     torch.manual_seed(cfg["seed"]); np.random.seed(cfg["seed"])
-    bgt = torch.tensor(bg, device=dev); cam0 = fr[0][1]
+    nc = cfg.get("near") or dict(NEAR_DEF); trn = bg | near if near is not None else bg
+    bgt = torch.tensor(bg, device=dev); trt = torch.tensor(trn, device=dev); cam0 = fr[0][1]
     cams_txt = os.path.join(a.dataset, "sparse", "0", "cameras.txt")
     write_dataset(os.path.join(a.work, "bg_eval"), make_views(cfg, geo, s, R, t, cfg["n_eval_views"], 1000 + cfg["seed"], cam0), cams_txt)
+    if near is not None:                                                    # inward-looking evaluation views (not trained on) of the near tier
+        write_dataset(os.path.join(a.work, "near_eval"), make_views(dict(cfg, **{k: nc[k] for k in ("heights", "pitches", "offset_m", "yaw_jitter_deg")}),
+                                                                    geo, s, R, t, cfg["n_eval_views"], 1500 + cfg["seed"], cam0, inward=True), cams_txt)
     dfx_py = a.difix_python
     if not cfg["difix"] or not dfx_py or not os.path.exists(dfx_py):
         info["difix"] = f"skipped (difix {cfg['difix']}, python {dfx_py})"; print("[bgref] " + info["difix"], flush=True); return p
@@ -177,35 +254,40 @@ def difix_distill(a, cfg, p, bg, geo, s, R, t, fr, deg, dev, info):
 
     def loss_of(img, gt):
         return (1 - cfg["ssim_lambda"]) * (img - gt).abs().mean() + cfg["ssim_lambda"] * (1 - ssim(img.permute(2, 0, 1)[None], gt.permute(2, 0, 1)[None]))
-    cand = make_views(cfg, geo, s, R, t, cfg["n_views"], cfg["seed"], cam0); log = dict(rounds=[], curve=[dict(step=0, train_psnr=ev_psnr())])
-    print(f"[bgref] difix: {int(bg.sum())} trainable background rows of {len(bg)}; {len(cand)} candidate views; train psnr {log['curve'][0]['train_psnr']}", flush=True)
+    cand = [(v, "bg") for v in make_views(cfg, geo, s, R, t, cfg["n_views"], cfg["seed"], cam0)]
+    if near is not None:                                                    # near tier: elevated views looking inwards (objects, bench, path)
+        cand += [(v, "near") for v in make_views(dict(cfg, **{k: nc[k] for k in ("heights", "pitches", "offset_m", "yaw_jitter_deg")}), geo, s, R, t,
+                                                 nc["n_views"], cfg["seed"] + 500, cam0, inward=True)]
+    log = dict(rounds=[], curve=[dict(step=0, train_psnr=ev_psnr())])
+    print(f"[bgref] difix: {int(bg.sum())} background + {int(trn.sum() - bg.sum())} near-tier trainable rows of {len(bg)}; {len(cand)} candidate views; train psnr {log['curve'][0]['train_psnr']}", flush=True)
     step, total, t0 = 0, cfg["rounds"] * cfg["iters_per_round"], time.time(); views = None
     for rnd in range(cfg["rounds"]):
         W = os.path.join(a.work, f"round{rnd}"); pseudo = []; st = []
         with torch.no_grad():
-            raster.r = r_eval; cur = {k: v.detach() for k, v in params.items()}; shp = share_params(cur, bgt); keepv = []
-            for nm, cam, c2w in (views if views is not None else cand):
+            raster.r = r_eval; cur = {k: v.detach() for k, v in params.items()}; keepv = []
+            shp = {"bg": share_params(cur, bgt), "near": share_params(cur, trt)}
+            for (nm, cam, c2w), kind in (views if views is not None else cand):
                 w2c = to_t(np.linalg.inv(c2w), dev); img, al, _ = raster.render(cur, w2c, *cam_args(cam), sh_degree=deg)
-                sh_, _, _ = raster.render(shp, w2c, *cam_args(cam), sh_degree=0); share = sh_.mean(-1) / al.clamp_min(1e-6)
+                sh_, _, _ = raster.render(shp[kind], w2c, *cam_args(cam), sh_degree=0); share = sh_.mean(-1) / al.clamp_min(1e-6)
                 vb = float(((al >= cfg["min_alpha"]) & (share >= cfg["min_bg_share"])).float().mean())
-                if views is None and vb < cfg["min_view_bg"]:
+                if views is None and vb < (cfg["min_view_bg"] if kind == "bg" else nc["min_view"]):
                     continue
-                keepv.append((nm, cam, c2w)); save_png(os.path.join(W, "render", nm), img)
+                keepv.append(((nm, cam, c2w), kind)); save_png(os.path.join(W, "render", nm), img)
                 np.save(os.path.join(W, "render", nm[:-4] + "_aux.npy"), torch.stack([al, share]).half().cpu().numpy())
             views = keepv if views is None else views
         if not views:
             info["difix"] = "no background-facing view passed min_view_bg"; print("[bgref] " + info["difix"], flush=True); break
         run_difix(argparse.Namespace(difix_python=dfx_py, timestep=cfg["timestep"]), os.path.join(W, "render"), os.path.join(W, "fixed"),
-                  {nm: os.path.join(a.dataset, "images", nearest_train(c2w, train)) for nm, _, c2w in views})
+                  {nm: os.path.join(a.dataset, "images", nearest_train(c2w, train)) for (nm, _, c2w), _k in views})
         mk_args = argparse.Namespace(blur_px=cfg["blur_px"], min_alpha=cfg["min_alpha"], max_lowfreq_change=cfg["max_lowfreq_change"])
-        for nm, cam, c2w in views:
+        for (nm, cam, c2w), kind in views:
             ren = load_rgb(os.path.join(W, "render", nm), dev).float() / 255; fix = load_rgb(os.path.join(W, "fixed", nm), dev).float() / 255
             aux = torch.from_numpy(np.load(os.path.join(W, "render", nm[:-4] + "_aux.npy")).astype(np.float32)).to(dev)
             m, s_ = make_masks(mk_args, ren, fix, aux[0]); m &= aux[1] >= cfg["min_bg_share"]; s_["kept"] = float(m.float().mean()); st.append(s_)
             save_png(os.path.join(W, "mask", nm), m.float()[..., None].expand(-1, -1, 3))
             if s_["kept"] >= cfg["min_valid"]:
-                pseudo.append((nm, cam, c2w, fix.half(), m))
-        rr_ = dict(round=rnd, views=len(views), used=len(pseudo), kept_mean=round(float(np.mean([x["kept"] for x in st])), 4) if st else None,
+                pseudo.append((nm, cam, c2w, fix.half(), m, cfg["pseudo_weight"] if kind == "bg" else nc["pseudo_weight"]))
+        rr_ = dict(round=rnd, views=len(views), views_near=sum(k_ == "near" for _, k_ in views), used=len(pseudo), kept_mean=round(float(np.mean([x["kept"] for x in st])), 4) if st else None,
                    hf_change_mean=round(float(np.mean([x["hf_change"] for x in st])), 5) if st else None)
         log["rounds"].append(rr_); print("[bgref] round " + json.dumps(rr_), flush=True)
         order = []
@@ -217,20 +299,20 @@ def difix_distill(a, cfg, p, bg, geo, s, R, t, fr, deg, dev, info):
                 raster.r = float(np.exp(np.random.uniform(np.log(rs[0]), np.log(rs[1]))))
             is_p = bool(pseudo) and np.random.rand() < cfg["pseudo_prob"]
             if is_p:
-                nm, cam, c2w, fix, m = pseudo[np.random.randint(len(pseudo))]
+                nm, cam, c2w, fix, m, pw = pseudo[np.random.randint(len(pseudo))]
             else:
                 if not order:
                     order = list(np.random.permutation(len(fr)))
                 nm, cam, c2w = fr[int(order.pop())]
             img = raster.render(params, to_t(np.linalg.inv(c2w), dev), *cam_args(cam), sh_degree=deg)[0]
             if is_p:
-                gt = torch.where(m[..., None], fix.float(), img.detach()); loss = cfg["pseudo_weight"] * loss_of(img, gt)
+                gt = torch.where(m[..., None], fix.float(), img.detach()); loss = pw * loss_of(img, gt)
             else:
                 gt = rgb[nm].float() / 255; loss = loss_of(img, gt)
             opt.zero_grad(set_to_none=True); loss.backward()
             for prm in params.values():
                 if prm.grad is not None:
-                    prm.grad[~bgt] = 0; prm.grad[~torch.isfinite(prm.grad)] = 0
+                    prm.grad[~trt] = 0; prm.grad[~torch.isfinite(prm.grad)] = 0
             opt.step()
             if step % cfg["log_every"] == 0 or step == 1:
                 print(f"[bgref] step {step:5d} {'P' if is_p else 'R'} loss {loss.item():.4f} psnr {psnr(img.detach(), gt):.2f} "
@@ -244,31 +326,51 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ply", required=True); ap.add_argument("--out", required=True); ap.add_argument("--dir", required=True)
     ap.add_argument("--dataset", required=True); ap.add_argument("--sim3-json", required=True); ap.add_argument("--cfg-json", default=None)
-    ap.add_argument("--work", required=True); ap.add_argument("--steps", nargs="*", default=["smooth", "difix"])
+    ap.add_argument("--work", required=True); ap.add_argument("--steps", nargs="*", default=None, help="default: config steps (smooth glitter near difix)")
+    ap.add_argument("--cloud", default=None, help="static LiDAR cloud (metric): glitter / near-tier removal only farther than near.lidar_m from it")
     ap.add_argument("--difix-python", default=os.path.join(os.environ.get("DIFIX_VENV", ""), "bin", "python"))
     ap.add_argument("--set", nargs="*", default=[], help="overrides, e.g. near_m=1.5 rounds=1 (values parsed as JSON)")
     a = ap.parse_args()
     import torch
     from finetune_ply_viewer import load_ply, save_ply, sh_deg, frames
     cj = json.load(open(a.cfg_json)) if a.cfg_json and os.path.exists(a.cfg_json) else {}
-    cfg = dict(DEF, **(cj.get("bg_refine") or {}))
+    cfg = dict(DEF, **(cj.get("bg_refine") or {})); cfg["near"] = dict(NEAR_DEF, **(cfg.get("near") or {}))
     for kv in a.set:
-        k, v = kv.split("=", 1)
+        k, v = kv.split("=", 1); dst = cfg
+        if k.startswith("near."):
+            dst, k = cfg["near"], k[5:]
         try:
-            cfg[k] = json.loads(v)
+            dst[k] = json.loads(v)
         except json.JSONDecodeError:
-            cfg[k] = v
+            dst[k] = v
+    a.steps = a.steps if a.steps is not None else [x for x in cfg["steps"] if x in ("smooth", "difix") or cfg["near"]["enable"]]
     os.makedirs(a.work, exist_ok=True); dev = "cuda"; s, R, t = sim3(a.sim3_json)
     vert, p = load_ply(a.ply, dev); N = len(p["means"]); deg = sh_deg(p); fr = frames(a.dataset, 0, "all")
     bg, geo = bg_mask(a, cfg, p["means"].cpu().numpy().astype(np.float64), fr, s, R, t)
     info = dict(ply=a.ply, rows_in=N, background=int(bg.sum()), object_zone=geo["objects"], near_path=geo["near"], steps=a.steps, cfg=cfg)
     print(f"[bgref] {a.ply}: {N} rows, background {int(bg.sum())} ({bg.mean():.1%}), object zones {geo['objects']}, near the path {geo['near']}", flush=True)
-    src = np.arange(N)
+    src = np.arange(N); near = None; st = None
+    if any(x in a.steps for x in ("glitter", "near")):
+        Xm = s * p["means"].cpu().numpy().astype(np.float64) @ R.T + t; near, dmesh = near_mask(a, cfg, Xm, bg); dlid = lidar_dist(a, Xm)
+        info["near_tier"] = int(near.sum()); print(f"[bgref] near tier {int(near.sum())} rows (mesh surfaces kept: {int((dmesh <= cfg['near']['mesh_keep_m']).sum())})", flush=True)
+    if any(x in a.steps for x in ("smooth", "glitter", "near")):
+        st = view_stats(p, fr, deg, dev, cfg["stats_every"])
+    sub = lambda d_, k_: {kk: v[k_] for kk, v in d_.items()}
     if "smooth" in a.steps:
-        t0 = time.time(); st = view_stats(p, fr, deg, dev, cfg["stats_every"]); ii = {}
-        p, keep = smooth(cfg, p, bg, st, ii); bg = bg[keep]; src = src[keep]; ii["seconds"] = round(time.time() - t0); info["smooth"] = ii
+        t0 = time.time(); ii = {}
+        p, keep = smooth(cfg, p, bg, st, ii); bg = bg[keep]; src = src[keep]; st = sub(st, keep); ii["seconds"] = round(time.time() - t0); info["smooth"] = ii
+        if near is not None:
+            near, Xm, dlid = near[keep], Xm[keep], dlid[keep]
+    if "glitter" in a.steps:
+        t0 = time.time(); ii = {}
+        p, keep = glitter(cfg, p, bg | near, st, Xm, dlid, s, ii); bg, near, src, Xm, dlid = bg[keep], near[keep], src[keep], Xm[keep], dlid[keep]; st = sub(st, keep)
+        ii["seconds"] = round(time.time() - t0); info["glitter"] = ii
+    if "near" in a.steps:
+        t0 = time.time(); ii = {}
+        p, keep = near_smooth(cfg, p, near, st, dlid, ii); bg, near, src = bg[keep], near[keep], src[keep]; ii["seconds"] = round(time.time() - t0); info["near"] = ii
     if "difix" in a.steps:
-        t0 = time.time(); ii = {}; p = difix_distill(a, cfg, p, bg, geo, s, R, t, fr, deg, dev, ii); ii["seconds"] = round(time.time() - t0); info["difix"] = ii
+        t0 = time.time(); ii = {}; p = difix_distill(a, cfg, p, bg, geo, s, R, t, fr, deg, dev, ii, near=near if "near" in a.steps else None)
+        ii["seconds"] = round(time.time() - t0); info["difix"] = ii
     save_ply(a.out, vert.data[src], p); info.update(rows_out=int(len(p["means"])), out=a.out)
     json.dump(info, open(os.path.splitext(a.out)[0] + "_bgref.json", "w"), indent=1, default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o))
     print("BG_REFINE " + json.dumps({k: v for k, v in info.items() if k not in ("cfg",)}, default=str)[:3000], flush=True)
