@@ -17,6 +17,12 @@ by that vertex's normal; surface = within surf_m of a mesh; BAND = outside the m
            entropy (binarise: solid or gone) + mask_lambda x band alpha outside the object's 2-D mask in its neighbourhood
            (mask = SAM 2.1 object masks of detect_objects.py segment that overlap the mesh silhouette, OR the silhouette;
            neighbourhood = silhouette dilated by nbhd_px): the floor / wall behind are not band rows, so they keep rendering
+  shadow   contact shadow (ambient occlusion from the mesh): floor-band gaussians (|h| < shadow_band_h, not mesh surface) within
+           shadow_reach_m of an object's floor projection (all mesh vertices projected on the floor plane) get colour x (1 - k_obj ao),
+           ao = exp(-(d / shadow_sigma_m)^2), d = horizontal distance to that projection (0 under the object); k_obj in [0, shadow_kmax]
+           is FITTED per object on the real training frames that see it (no shadow where the photos have none). Where the shadow
+           replaces it, the semi-transparent floor-band haze goes first: opacity < shadow_haze_op, > shadow_haze_h above the plane,
+           within shadow_haze_m of the projection with ao >= shadow_haze_ao
   haze_clean.py --ply IN --out OUT --dir <layers dir> --dataset TRAIN --sim3-json S --cfg-json cfg --work W --cloud LIDAR
                 [--seg-dir <detect>/seg] [--orbit <orbit dataset>] [--steps diag carve glitter tune] [--set k=v]
 """
@@ -28,7 +34,8 @@ HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, os.path.di
 DEF = dict(enable=False, steps=["carve", "glitter", "tune"], surf_m=0.006, band_m=0.15, floor_h=0.03, carve_m=0.02, carve_op=0.8,
            carve_min_views=2, carve_frac=0.5, protect_m=0.01, carve_every=2, surf_glitter_smax_m=0.004, surf_glitter_tw=0.05,
            surf_glitter_dev=0.2, tune_iters=600, tune_lr_mult=0.5, ent_lambda=0.01, mask_lambda=0.1, nbhd_px=25, seg_every=1,
-           diag_ids=[2, 6, 19, 21, 3, 25, 26], display_scale=1.8)
+           diag_ids=[2, 6, 19, 21, 3, 25, 26], display_scale=1.8, shadow_band_h=0.05, shadow_sigma_m=0.05, shadow_reach_m=0.15, shadow_kmax=0.6,
+           shadow_haze_op=0.5, shadow_haze_h=0.008, shadow_haze_m=0.10, shadow_haze_ao=0.2, shadow_iters=300, shadow_lr=0.05, shadow_views=24)
 
 
 def zones(a, cfg, Xm, s, R, t):
@@ -196,6 +203,55 @@ def tune(a, cfg, p, Z, fr, deg, dev, s, R, t, info):
     return {k: v.detach() for k, v in params.items()}
 
 
+def shadow(a, cfg, p, Z, fr, deg, dev, s, R, t, info):
+    import torch
+    from scipy.spatial import cKDTree
+    from finetune_ply_viewer import ViewerRaster, cam_args, to_t
+    from refine_poses_gsplat import load_rgb, psnr
+    C0_ = 0.28209479177387814
+    ej = json.load(open(os.path.join(a.dir, "evidence.json"))); n = np.asarray(ej["floor"]["n"], float); d = float(ej["floor"]["d"])
+    e1 = np.cross(n, [1.0, 0, 0]); e1 = e1 if np.linalg.norm(e1) > 0.3 else np.cross(n, [0, 1.0, 0]); e1 /= np.linalg.norm(e1); e2 = np.cross(n, e1)
+    Xm = s * p["means"].cpu().numpy().astype(np.float64) @ R.T + t; h = Xm @ n + d; uv = np.stack([Xm @ e1, Xm @ e2], 1)
+    fb = (np.abs(h) < cfg["shadow_band_h"]) & ~Z["surf"]; ids = [i for i, _ in Z["meshes"]]
+    ao = np.zeros(len(Xm)); oi = np.full(len(Xm), -1); dmin = np.full(len(Xm), np.inf)
+    for k, (oid, z) in enumerate(Z["meshes"]):
+        V = z["V"].astype(np.float64); fp = np.stack([V @ e1, V @ e2], 1)[::4]; tr = cKDTree(fp)
+        dd = tr.query(uv[fb], distance_upper_bound=cfg["shadow_reach_m"])[0]; a_ = np.where(np.isfinite(dd), np.exp(-(dd / cfg["shadow_sigma_m"]) ** 2), 0)
+        ii = np.nonzero(fb)[0]; better = a_ > ao[ii]; ao[ii[better]] = a_[better]; oi[ii[better]] = k; dmin[ii[better]] = dd[better]
+    op = 1 / (1 + np.exp(-p["opacities"].cpu().numpy()))
+    rm = fb & (op < cfg["shadow_haze_op"]) & (h > cfg["shadow_haze_h"]) & (dmin <= cfg["shadow_haze_m"]) & (ao >= cfg["shadow_haze_ao"])
+    keep = ~rm; kt = torch.tensor(keep, device=dev); p = {k: v[kt] for k, v in p.items()}; ao, oi = ao[keep], oi[keep]
+    sel = np.nonzero(oi >= 0)[0]; st = torch.tensor(sel, device=dev); aot = torch.tensor(ao[sel], dtype=torch.float32, device=dev); oit = torch.tensor(oi[sel], device=dev)
+    rgb0 = (0.5 + C0_ * p["sh0"][st, 0]).detach(); shN0 = p["shN"][st].detach()
+    logit = torch.nn.Parameter(torch.full((len(ids),), -2.0, device=dev)); opt = torch.optim.Adam([logit], lr=cfg["shadow_lr"])
+    def apply(pp):
+        f = 1 - torch.sigmoid(logit)[oit] * cfg["shadow_kmax"] * aot
+        q = dict(pp); sh0 = pp["sh0"].clone(); sh0[st, 0] = (rgb0 * f[:, None] - 0.5) / C0_; q["sh0"] = sh0
+        if pp["shN"].shape[1]:
+            shN = pp["shN"].clone(); shN[st] = shN0 * f[:, None, None]; q["shN"] = shN
+        return q
+    vs = set()
+    for oid in ids:
+        f_ = os.path.join(a.dir, "ev", f"obj{oid}.npz")
+        if os.path.exists(f_):
+            v_ = [str(x) for x in np.load(f_)["views"]]; vs.update(v_[::max(1, len(v_) // cfg["shadow_views"])])
+    frs = [x for x in fr if x[0] in vs]; Rv = ViewerRaster("ss352", "exact", display_scale=cfg["display_scale"]); rng = np.random.default_rng(0)
+    rgb = {n_: load_rgb(os.path.join(a.dataset, "images", n_), dev) for n_, _, _ in frs}; pd = {k: v.detach() for k, v in p.items()}
+    def evp(pp):
+        with torch.no_grad():
+            return round(float(np.mean([psnr(Rv.render(pp, to_t(np.linalg.inv(c2w), dev), *cam_args(cam), sh_degree=deg)[0], rgb[n_].float() / 255) for n_, cam, c2w in frs[::4]])), 3)
+    p0 = evp(pd)
+    for it in range(cfg["shadow_iters"]):
+        nm, cam, c2w = frs[rng.integers(len(frs))]; img = Rv.render(apply(pd), to_t(np.linalg.inv(c2w), dev), *cam_args(cam), sh_degree=deg)[0]
+        loss = (img - rgb[nm].float() / 255).abs().mean(); opt.zero_grad(set_to_none=True); loss.backward(); opt.step()
+    with torch.no_grad():
+        p = apply(pd); kk = (torch.sigmoid(logit) * cfg["shadow_kmax"]).cpu().numpy()
+    info.update(floor_band_rows=int(fb.sum()), haze_removed=int(rm.sum()), shaded_rows=int(len(sel)), frames=len(frs), psnr_before=p0, psnr_after=evp(p),
+                k={str(i): round(float(x), 3) for i, x in zip(ids, kk)})
+    print("[haze] shadow " + json.dumps(info), flush=True)
+    return {k: v.detach() for k, v in p.items()}, keep
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for k in ("--ply", "--dir", "--dataset", "--sim3-json", "--work"):
@@ -232,6 +288,8 @@ def main():
         st = st if st is not None else view_stats(p, fr, deg, dev, 1)
         gc = dict(near=dict(NEAR_DEF, glitter_smax_m=cfg["surf_glitter_smax_m"], glitter_tw=cfg["surf_glitter_tw"], glitter_dev=cfg["surf_glitter_dev"]))
         ii = {}; p, keep = glitter(gc, p, Z["surf"], st, Xm, dlid, s, ii); Z = sub(Z, keep); src = src[keep]; info["glitter"] = ii
+    if "shadow" in steps:
+        ii = {}; p, keep = shadow(a, cfg, p, Z, fr, deg, dev, s, R, t, ii); Z = sub(Z, keep); src = src[keep]; info["shadow"] = ii
     if "tune" in steps:
         ii = {}; p = tune(a, cfg, p, Z, fr, deg, dev, s, R, t, ii); info["tune"] = ii
     if a.out:
