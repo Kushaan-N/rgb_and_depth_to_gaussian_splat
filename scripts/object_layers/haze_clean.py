@@ -35,7 +35,9 @@ DEF = dict(enable=False, steps=["carve", "glitter", "tune"], surf_m=0.006, band_
            carve_min_views=2, carve_frac=0.5, protect_m=0.01, carve_every=2, surf_glitter_smax_m=0.004, surf_glitter_tw=0.05,
            surf_glitter_dev=0.2, tune_iters=600, tune_lr_mult=0.5, ent_lambda=0.01, mask_lambda=0.1, nbhd_px=25, seg_every=1,
            diag_ids=[2, 6, 19, 21, 3, 25, 26], display_scale=1.8, shadow_band_h=0.05, shadow_sigma_m=0.05, shadow_reach_m=0.15, shadow_kmax=0.6,
-           shadow_haze_op=0.5, shadow_haze_h=0.008, shadow_haze_m=0.10, shadow_haze_ao=0.2, shadow_iters=300, shadow_lr=0.05, shadow_views=24)
+           shadow_haze_op=0.5, shadow_haze_h=0.008, shadow_haze_m=0.10, shadow_haze_ao=0.2, shadow_iters=300, shadow_lr=0.05, shadow_views=24,
+           smear_lum=0.25, smear_reach_m=0.3, smear_h_m=0.3, base_reach_m=0.3, base_h_m=0.3, base_tw=0.02, base_views=2, base_dev=0.1,
+           base_radii=[0.25, 0.5], base_stat="median", base_donor_tw=0.05, base_donor_dh_m=0.05, base_donor_mesh_m=0.05)
 
 
 def zones(a, cfg, Xm, s, R, t):
@@ -48,7 +50,7 @@ def zones(a, cfg, Xm, s, R, t):
     out = ((Xm - V[jj]) * Nn[jj]).sum(1) > 0; h = Xm @ n + d
     band = np.isfinite(dm) & (dm > cfg["surf_m"]) & (dm <= cfg["band_m"]) & out & (h > cfg["floor_h"])
     surf = np.isfinite(dm) & (dm <= cfg["surf_m"])
-    return dict(dm=np.where(np.isfinite(dm), dm, 9.0), obj=np.where(np.isfinite(dm), oid[jj], -1), band=band, surf=surf, h=h,
+    return dict(dm=np.where(np.isfinite(dm), dm, 9.0), obj=np.where(np.isfinite(dm), oid[jj], -1), band=band, surf=surf, h=h, inside=np.isfinite(dm) & ~out,
                 meshes=Ms, V=V)
 
 
@@ -252,6 +254,104 @@ def shadow(a, cfg, p, Z, fr, deg, dev, s, R, t, info):
     return {k: v.detach() for k, v in p.items()}, keep
 
 
+def smear_diag(a, cfg, p, Z, st, deg, dev, info):
+    """dark smear at an object's base (v25: o2): in the close orbit views of --diag-ids, pixels that are dark (luminance <
+    smear_lum), outside the object's surface silhouette (its mesh-surface rows rendered alone, alpha < 0.5) and within the
+    object's floor neighbourhood (the blend-weighted point is < smear_reach_m from the object's floor projection, < smear_h_m
+    high) are traced to the gaussians drawing them. Per gaussian: tier, inserted (compose row: on a mesh vertex, < 0.2 mm), inside
+    the mesh, colour, opacity, size, training support, mesh / LiDAR distance, height."""
+    import torch
+    from PIL import Image
+    from scipy.spatial import cKDTree
+    from clean_haze import make_raster
+    from finetune_ply_viewer import frames, cam_args, to_t
+    s = a._s; s_, R, t = a._sim3; N = len(p["means"]); Rr = make_raster(cfg["display_scale"])
+    ej = json.load(open(os.path.join(a.dir, "evidence.json"))); n = np.asarray(ej["floor"]["n"], float); d = float(ej["floor"]["d"])
+    e1 = np.cross(n, [1.0, 0, 0]); e1 = e1 if np.linalg.norm(e1) > 0.3 else np.cross(n, [0, 1.0, 0]); e1 /= np.linalg.norm(e1); e2 = np.cross(n, e1)
+    Xm = s * p["means"].cpu().numpy().astype(np.float64) @ R.T + t; uv = np.stack([Xm @ e1, Xm @ e2], 1)
+    op = 1 / (1 + np.exp(-p["opacities"].cpu().numpy())); rgb = np.clip(0.5 + 0.28209479177387814 * p["sh0"][:, 0].cpu().numpy(), 0, 1); lum = rgb.mean(1)
+    smax = s * np.exp(p["scales"].cpu().numpy()).max(1); flat = np.sort(np.exp(p["scales"].cpu().numpy()), 1); flat = flat[:, 0] / np.maximum(flat[:, 1], 1e-12)
+    inserted = Z["dm"] < 2e-4; inside = Z["inside"]
+    out = {}
+    for oid in cfg["diag_ids"]:
+        z = dict(Z["meshes"])[oid]; V = z["V"].astype(np.float64); fp = cKDTree(np.stack([V @ e1, V @ e2], 1)[::4])
+        near = (fp.query(uv, distance_upper_bound=cfg["smear_reach_m"])[0] < np.inf) & (Z["h"] < cfg["smear_h_m"])
+        surf_o = torch.tensor(Z["surf"] & (Z["obj"] == oid), device=dev); ps = {k: v[surf_o] for k, v in p.items()}
+        nt = torch.tensor(near, device=dev); wsm = torch.zeros(N, device=dev); wall = torch.zeros(N, device=dev); od = os.path.join(a.work, f"smear_o{oid}"); os.makedirs(od, exist_ok=True)
+        views = [v for v in frames(a.orbit, 0, "all") if v[0].startswith(f"o{oid}_h")]; npx = []
+        for nm, cam, c2w in views:
+            with torch.no_grad():
+                w2c = to_t(np.linalg.inv(c2w), dev); _, als, _ = Rr.render(ps, w2c, *cam_args(cam), sh_degree=0)
+                img, al, _ = Rr.render(p, w2c, *cam_args(cam), sh_degree=deg); gid, pid, w = Rr.pairs
+                nearpx = torch.zeros(img.shape[0] * img.shape[1], device=dev).index_add_(0, pid, w * nt[gid].float()).view(img.shape[:2])
+                m = (img.mean(-1) < cfg["smear_lum"]) & (als < 0.5) & (nearpx > 0.5 * al) & (al > 0.5)
+                mf = m.reshape(-1).float(); wsm.index_add_(0, gid, w * mf[pid]); wall.index_add_(0, gid, w * nt[gid].float())
+            npx.append(int(m.sum()))
+            Image.fromarray(np.concatenate([(img.cpu().numpy() * 255).astype(np.uint8), np.repeat((m.cpu().numpy()[..., None] * 255).astype(np.uint8), 3, -1)], 1)).save(os.path.join(od, nm[:-4] + ".jpg"), quality=85)
+        wsm, wall = wsm.cpu().numpy(), wall.cpu().numpy(); sm = wsm > 1e-4; tot = max(wsm.sum(), 1e-9)
+        def qs(x, m_, ww):
+            x, ww = np.asarray(x, np.float64)[m_], ww[m_]; o = np.argsort(x); c = np.cumsum(ww[o]); c /= max(c[-1], 1e-12)
+            return [round(float(x[o][min(np.searchsorted(c, q), len(x) - 1)]), 4) for q in (0.1, 0.25, 0.5, 0.75, 0.9)] if m_.any() else None
+        tier = np.where(inserted, "inserted_mesh", np.where(Z["surf"], "splat_on_mesh_surface", np.where(Z["band"], "band", np.where(np.abs(Z["h"]) < 0.03, "floor_band", "other"))))
+        feats = dict(opacity=op, lum=lum, smax_m=smax, flat=flat, train_max_w=st["train_max_w"], nviews=st["nviews"], mesh_m=Z["dm"], lidar_m=a._dlid, h_m=Z["h"])
+        out[str(oid)] = dict(views=len(views), smear_px=int(sum(npx)),
+                             tier_share={tt: round(float(wsm[tier == tt].sum() / tot), 4) for tt in np.unique(tier)},
+                             inside_share=round(float(wsm[inside].sum() / tot), 4), own_object_share=round(float(wsm[Z["obj"] == oid].sum() / tot), 4),
+                             smear_weighted={k: qs(v, sm, wsm) for k, v in feats.items()}, near_weighted={k: qs(v, wall > 1e-4, wall) for k, v in feats.items()})
+        print(f"[haze] smear o{oid} " + json.dumps(out[str(oid)]), flush=True)
+    info.update(out)
+
+
+def base_fix(cfg, p, Z, st, s, R, t, a, info):
+    """dark smear at object bases (smear_diag on v25 o2: 53 % floor band + 45 % band / low clutter, NOT the inserted mesh rows; dark
+    (luminance median 0.10), opaque, 1-8 cm, drawn by ~no training view (median 1 view, weight 0.005): the occluded floor / clutter
+    under and between the object's parts that no camera saw, keeping the object's dark colour). Gaussians within base_reach_m of
+    an object's floor projection, below base_h_m, not on a mesh surface, drawn by <= base_views training views or with training
+    weight < base_tw, whose colour deviates by > base_dev from their reliable neighbours (training weight >= base_donor_tw, opacity
+    > 0.3, farther than base_donor_mesh_m from every mesh, within base_donor_dh_m in height, nearest radius of base_radii with any donor) take the donors' opacity x area weighted
+    colour, view-dependent part dropped. Seen surfaces (tape, LiDAR-confirmed floor that cameras saw) are never candidates."""
+    import torch
+    from scipy.spatial import cKDTree
+    C0_ = 0.28209479177387814; dev = p["means"].device
+    ej = json.load(open(os.path.join(a.dir, "evidence.json"))); n = np.asarray(ej["floor"]["n"], float); d = float(ej["floor"]["d"])
+    e1 = np.cross(n, [1.0, 0, 0]); e1 = e1 if np.linalg.norm(e1) > 0.3 else np.cross(n, [0, 1.0, 0]); e1 /= np.linalg.norm(e1); e2 = np.cross(n, e1)
+    Xm = s * p["means"].cpu().numpy().astype(np.float64) @ R.T + t; uv = np.stack([Xm @ e1, Xm @ e2], 1); h = Xm @ n + d
+    near = np.zeros(len(Xm), bool)
+    for _, z in Z["meshes"]:
+        V = z["V"].astype(np.float64); near |= cKDTree(np.stack([V @ e1, V @ e2], 1)[::4]).query(uv, distance_upper_bound=cfg["base_reach_m"])[0] < np.inf
+    op = 1 / (1 + np.exp(-p["opacities"].cpu().numpy())); rgb = np.clip(0.5 + C0_ * p["sh0"][:, 0].cpu().numpy(), 0, 1)
+    area = (s * np.exp(p["scales"].cpu().numpy())) ** 2; area = np.sort(area, 1)[:, 1:].prod(1) ** 0.5
+    weak = (st["nviews"] <= cfg["base_views"]) | (st["train_max_w"] < cfg["base_tw"])
+    cand = near & (h < cfg["base_h_m"]) & ~Z["surf"] & weak
+    # donors: seen, opaque, and not part of / next to an object (its own dark pieces would just copy the smear)
+    donor = ~cand & ~Z["surf"] & (op > 0.3) & (st["train_max_w"] >= cfg["base_donor_tw"]) & (Z["dm"] > cfg["base_donor_mesh_m"]); di = np.nonzero(donor)[0]; tr = cKDTree(Xm[di])
+    ci = np.nonzero(cand)[0]; nb = np.zeros((len(ci), 3)); has = np.zeros(len(ci), bool)
+    for r in cfg["base_radii"]:
+        todo = np.nonzero(~has)[0]
+        if not len(todo):
+            break
+        lst = tr.query_ball_point(Xm[ci[todo]], r)
+        for k, js in zip(todo, lst):
+            if not js:
+                continue
+            js = di[np.asarray(js)]; js = js[np.abs(h[js] - h[ci[k]]) <= cfg["base_donor_dh_m"]]
+            if len(js):
+                if cfg["base_stat"] == "median":                            # robust: the seen floor dominates, a dark seen strip next to
+                    nb[k] = np.median(rgb[js], 0)                           # the object (its shadowed interior) does not
+                else:
+                    w = op[js] * area[js]; nb[k] = (w[:, None] * rgb[js]).sum(0) / max(w.sum(), 1e-12)
+                has[k] = True
+    fix = has & (np.abs(rgb[ci] - nb).max(1) > cfg["base_dev"]); fi = ci[fix]
+    sh0 = p["sh0"].clone(); sh0[torch.tensor(fi, device=dev), 0] = torch.tensor((nb[fix] - 0.5) / C0_, device=dev, dtype=sh0.dtype); p["sh0"] = sh0
+    if p["shN"].shape[1] and len(fi):
+        shN = p["shN"].clone(); shN[torch.tensor(fi, device=dev)] = 0; p["shN"] = shN
+    lum = rgb.mean(1)
+    info.update(candidates=int(cand.sum()), recoloured=int(fix.sum()), no_donor=int((~has).sum()), darker_fixed=int((lum[fi] < nb[fix].mean(1)).sum()),
+                recoloured_by_obj={str(k): int(v) for k, v in zip(*np.unique(Z["obj"][fi], return_counts=True))})
+    print("[haze] base_fix " + json.dumps(info), flush=True)
+    return p
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for k in ("--ply", "--dir", "--dataset", "--sim3-json", "--work"):
@@ -277,10 +377,16 @@ def main():
     info = dict(ply=a.ply, rows_in=N, band=int(Z["band"].sum()), surface=int(Z["surf"].sum()), steps=steps, cfg=cfg); src = np.arange(N)
     print(f"[haze] {N} rows: band {int(Z['band'].sum())}, mesh surface {int(Z['surf'].sum())}", flush=True)
     sub = lambda d_, k_: {kk: (v[k_] if isinstance(v, np.ndarray) and len(v) == len(k_) else v) for kk, v in d_.items()}
-    st = view_stats(p, fr, deg, dev, 1) if any(x in steps for x in ("diag", "glitter")) else None
+    a._sim3 = (s, R, t)
+    st = view_stats(p, fr, deg, dev, 1) if any(x in steps for x in ("diag", "glitter", "smear_diag")) else None
     fs = front_stats(a, cfg, p, Z, fr, deg, dev, s, R, t) if any(x in steps for x in ("diag", "carve")) else None
     if "diag" in steps:
         ii = {}; diag(a, cfg, p, Z, st, fs, deg, dev, ii); info["diag"] = ii
+    if "smear_diag" in steps:
+        ii = {}; smear_diag(a, cfg, p, Z, st, deg, dev, ii); info["smear_diag"] = ii
+    if "base_fix" in steps:
+        st = st if st is not None else view_stats(p, fr, deg, dev, 1)
+        ii = {}; p = base_fix(cfg, p, Z, st, s, R, t, a, ii); info["base_fix"] = ii
     if "carve" in steps:
         ii = {}; p, keep = carve(cfg, p, Z, fs, dlid, ii); Z = sub(Z, keep); dlid = dlid[keep]; Xm = Xm[keep]; src = src[keep]
         st = sub(st, keep) if st is not None else None; info["carve"] = ii
