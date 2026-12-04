@@ -359,6 +359,25 @@ object_layers:
       pitches: [20.0, 35.0]
       min_view: 0.2
       pseudo_weight: 0.2
+  haze:                       # haze shell around the meshed objects (scripts/object_layers/haze_clean.py, gsplat venv). Band = outside the
+    enable: true              #   mesh, surf_m .. band_m from it, above floor_h. Diagnosis on v24 (diag step, close orbits): the shell is
+    steps: [carve, glitter, tune]  # LARGE (s_max median 2.7 cm), semi-transparent (40 % of its weight at opacity 0.1-0.6), well seen
+    surf_m: 0.006             #   (median 67 training views) silhouette-edge gaussians; only ~14 % of it lies in front of the surface on
+    band_m: 0.15              #   training rays. carve: band, opacity < carve_op, > carve_m in front of the first surface (LiDAR / mesh
+    floor_h: 0.03             #   surface rows) in >= carve_min_views and >= carve_frac of its views, > protect_m from LiDAR and mesh
+    carve_m: 0.02             #   -> removed. glitter: v24 speckle recolour on the mesh-surface tier (stricter surf_glitter_*). tune: only
+    carve_op: 0.8             #   band rows train: real-frame anchor + ent_lambda x opacity entropy + mask_lambda x band alpha outside
+    carve_min_views: 2        #   the SAM 2.1 object masks (or the mesh silhouette) within nbhd_px of the silhouette
+    carve_frac: 0.5
+    protect_m: 0.01
+    surf_glitter_smax_m: 0.004
+    surf_glitter_tw: 0.05
+    surf_glitter_dev: 0.2
+    tune_iters: 600
+    tune_lr_mult: 0.5
+    ent_lambda: 0.01
+    mask_lambda: 0.1
+    nbhd_px: 25
   needles:                    # after compose: needle / pin smoothing (scripts/object_layers/needle_fix.py)
     enable: true
     mode: clamp               # (v20d test: clamp objects+floor -0.12 dB on-path, split -0.25, split everywhere -5.6) split: k rounder gaussians along the long axis; clamp: ratio clamped, footprint a*b kept
