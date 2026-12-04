@@ -21,6 +21,8 @@
 #   needles    needle / pin smoothing (object_layers.needles: needle_fix.py) -> <E>/<NAME>_layers[_TAG]{,_refaxes}.ply
 #   bgrefine   background far from the trajectory (object_layers.bg_refine: bg_refine.py): needle clamp, haze, SH damping of
 #              grazing-only gaussians, Difix novel-view distillation of the background rows only (needles then write *_prebg.ply)
+#   haze       haze shell around the meshed objects (object_layers.haze: haze_clean.py): free-space carving of band gaussians in
+#              front of the mesh / LiDAR surface, speckle recolour of the mesh-surface tier, mask-guided band fine-tune (SAM masks)
 #   eval       live SuperSplat: on-path both sort modes, orbit montages before / after, off-path moves
 #   WHY=... scripts/sub.sh -A pi_donghyunkim_umass_edu -o logs/%x-%j.out sbatch/object_layers.sbatch configs/<seq>.yaml
 # Env: COMPOSED / CLEAN_ARGS / CLEAN_STATS / CLEAN_MAP (clean stage, see there), NEEDLES_ENABLE=0|1 (overrides the config), VLM_ENABLE=0 (no API calls at all, cache unused), NAME (input <E>/<NAME>.ply), IN, TAG, REF_NAME (objects / orbit source), ASSET_GEN (asset dir to reuse), STAGES (subset, in
@@ -53,7 +55,7 @@ DATA="$P/onpath/data_orig"; TEST="$P/onpath/test"; RT="$P/viewer_bench/reference
 CLOUD="$P/offpath/depth/lidar_static.ply"; [ -f "$CLOUD" ] || CLOUD="$P/depth_cloud.ply"
 SO=scripts/solidify_unseen.py; OL=scripts/object_layers/object_layers.py; VL=scripts/object_layers/vlm.py; VS=(scripts/viewer_shots.py --engine current)
 MOVES="${MOVES:-0 -0.3 1.0;0 -0.6 1.5}"; EVERY_OFF="${EVERY_OFF:-40}"
-STAGES="${STAGES:-prep detect assets evidence recipe refine candidates select finalize floor compose clean needles bgrefine meshes eval}"
+STAGES="${STAGES:-prep detect assets evidence recipe refine candidates select finalize floor compose clean needles bgrefine haze meshes eval}"
 has() { [[ " $STAGES " == *" $1 "* ]]; }; need() { [ ! -e "$1" ]; }; needt() { [ "${FORCE:-0}" = 1 ] || [ ! -e "$1" ]; }
 hostname; date; (nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null || echo "no GPU"); mkdir -p "$T" "$D" logs
 module load cuda/12.4.1 gcc/9.4.0 2>/dev/null || true; module list 2>&1 | tail -2
@@ -176,6 +178,7 @@ if has floor; then
     "$SPY" scripts/fill_harm_ply.py --base "$T/floor_base.ply" --filled "$T/floor_filled.ply" --dataset "$DATA" --out "$BG" | tail -3
   fi
 fi
+HZ="${HAZE_ENABLE:-$(get object_layers.haze.enable 0)}"; LASTPLY="$OUTPLY"; [ "$HZ" = 1 ] && OUTPLY="${LASTPLY%.ply}_prehaze.ply"
 BGR="${BGREFINE_ENABLE:-$(get object_layers.bg_refine.enable 0)}"; FINALPLY="$OUTPLY"; [ "$BGR" = 1 ] && OUTPLY="${FINALPLY%.ply}_prebg.ply"
 NEEDLES="${NEEDLES_ENABLE:-$(get object_layers.needles.enable 0)}"; CMPOUT="$OUTPLY"; [ "$NEEDLES" = 1 ] && CMPOUT="${OUTPLY%.ply}_preneedle.ply"
 # scene cleanup between compose and the needle clamp (scene_clean.py: floor rebuild + background cleanup, config blocks
@@ -226,8 +229,19 @@ if [ "$BGR" = 1 ]; then   # background refinement of the finished scene (BGR_ARG
   fi
   OUTPLY="$FINALPLY"
 fi
-if has compose || has needles || has clean || has bgrefine; then
-  [ -z "$FRAME" ] || { { has needles || has clean || has bgrefine || needt "${OUTPLY%.ply}_refaxes.ply"; } && "$CPUPY" scripts/sim3_align_splat.py --colmap-model "$P/dataset/sparse/0" \
+if [ "$HZ" = 1 ]; then   # haze shell around the objects (HZ_ARGS: extra haze_clean.py flags, e.g. "--steps carve" / "--set mask_lambda=0.2")
+  [ "$BGR" = 1 ] || [ "$NEEDLES" = 1 ] || OUTPLY="$CMPOUT"
+  if { has compose || has needles || has clean || has bgrefine || has haze; } && [ -f "$OUTPLY" ]; then
+    SEGH=(); [ -d "$DD/seg" ] && SEGH=(--seg-dir "$DD/seg")
+    # shellcheck disable=SC2086
+    { has haze || has bgrefine || has needles || has clean || needt "$LASTPLY"; } && "$SPY" scripts/object_layers/haze_clean.py --ply "$OUTPLY" --out "$LASTPLY" \
+      --dir "$T" --dataset "$DATA" --sim3-json "$P/sim3.json" --cfg-json "$T/config.json" --work "$T/haze" --cloud "$CLOUD" "${SEGH[@]}" ${HZ_ARGS:-} 2>&1 \
+      | grep -E "\[haze\] (carve|tune \{)|\[bgref\] glitter|HAZE_CLEAN|Error|Traceback|error" | cut -c1-2000
+  fi
+  OUTPLY="$LASTPLY"
+fi
+if has compose || has needles || has clean || has bgrefine || has haze; then
+  [ -z "$FRAME" ] || { { has needles || has clean || has bgrefine || has haze || needt "${OUTPLY%.ply}_refaxes.ply"; } && "$CPUPY" scripts/sim3_align_splat.py --colmap-model "$P/dataset/sparse/0" \
     --gt-model "$FRAME" --in-ply "$OUTPLY" --out-ply "${OUTPLY%.ply}_refaxes.ply" | tail -1; }
   ls -la "$OUTPLY"*; md5sum "$OUTPLY" | tee "$T/output.md5"
   # floor-only views behind / above every meshed object, input vs layered background (objects removed in both)
