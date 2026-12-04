@@ -361,7 +361,7 @@ object_layers:
       pseudo_weight: 0.2
   haze:                       # haze shell around the meshed objects (scripts/object_layers/haze_clean.py, gsplat venv). Band = outside the
     enable: true              #   mesh, surf_m .. band_m from it, above floor_h. Diagnosis on v24 (diag step, close orbits): the shell is
-    steps: [carve, glitter, tune]  # LARGE (s_max median 2.7 cm), semi-transparent (40 % of its weight at opacity 0.1-0.6), well seen
+    steps: [base_fix, carve, glitter, tune]  # LARGE (s_max median 2.7 cm), semi-transparent (40 % of its weight at opacity 0.1-0.6), well seen
     surf_m: 0.006             #   (median 67 training views) silhouette-edge gaussians; only ~14 % of it lies in front of the surface on
     band_m: 0.15              #   training rays. carve: band, opacity < carve_op, > carve_m in front of the first surface (LiDAR / mesh
     floor_h: 0.03             #   surface rows) in >= carve_min_views and >= carve_frac of its views, > protect_m from LiDAR and mesh
@@ -378,6 +378,16 @@ object_layers:
     ent_lambda: 0.01
     mask_lambda: 0.1
     nbhd_px: 25
+    base_reach_m: 0.3         # base_fix (v27): dark smear at object bases = never-seen floor / clutter gaussians (<= base_views views or
+    base_h_m: 0.3             #   training weight < base_tw) within base_reach_m of an object's floor projection; recoloured to the median
+    base_tw: 0.02             #   colour of seen, opaque donors (> base_donor_mesh_m from every mesh, same height +- base_donor_dh_m) within
+    base_views: 2             #   the nearest of base_radii, when they differ by > base_dev. Seen surfaces (tape, floor) never change.
+    base_dev: 0.1
+    base_radii: [0.25, 0.5]
+    base_stat: median
+    base_donor_tw: 0.05
+    base_donor_dh_m: 0.05
+    base_donor_mesh_m: 0.05
   needles:                    # after compose: needle / pin smoothing (scripts/object_layers/needle_fix.py)
     enable: true
     mode: clamp               # (v20d test: clamp objects+floor -0.12 dB on-path, split -0.25, split everywhere -5.6) split: k rounder gaussians along the long axis; clamp: ratio clamped, footprint a*b kept
